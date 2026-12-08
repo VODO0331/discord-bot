@@ -216,12 +216,70 @@ def fetch_us_macro_sentiment() -> List[Dict[str, Any]]:
     return results
 
 
+def fetch_us_extended_hours(
+    targets: Optional[List[tuple]] = None,
+) -> List[Dict[str, Any]]:
+    """
+    擷取美股核心指標權值股之延長時段報價（盤後 Post-Market / 盤前 Pre-Market），
+    對應美股 23/5 全天候交易機制，補強常規盤官方收盤價外的即時波動。
+    """
+    if targets is None:
+        targets = [
+            ("TSM", "台積電 ADR"),
+            ("NVDA", "輝達"),
+            ("AAPL", "蘋果"),
+            ("MSFT", "微軟"),
+            ("AVGO", "博通"),
+            ("AMD", "超微"),
+            ("META", "Meta"),
+            ("TSLA", "特斯拉"),
+        ]
+
+    results: List[Dict[str, Any]] = []
+    for sym, name in targets:
+        try:
+            info = yf.Ticker(sym).info or {}
+            pre_price = info.get("preMarketPrice")
+            pre_pct = info.get("preMarketChangePercent")
+            post_price = info.get("postMarketPrice")
+            post_pct = info.get("postMarketChangePercent")
+
+            # 優先讀取當下活躍的延長時段（盤前或盤後）
+            session = None
+            ext_price = None
+            ext_pct = None
+
+            if pre_price is not None and pre_pct is not None:
+                session = "盤前"
+                ext_price = float(pre_price)
+                ext_pct = float(pre_pct)
+            elif post_price is not None and post_pct is not None:
+                session = "盤後"
+                ext_price = float(post_price)
+                ext_pct = float(post_pct)
+
+            if session and ext_price is not None and ext_pct is not None:
+                results.append({
+                    "symbol": sym,
+                    "name": name,
+                    "session": session,
+                    "price": round(ext_price, 2),
+                    "change_percent": round(ext_pct, 2),
+                    "is_up": ext_pct >= 0,
+                })
+        except Exception as e:
+            logger.warning(f"擷取 {sym} 延長時段報價失敗: {e}")
+
+    return results
+
+
 def get_morning_market_data() -> Dict[str, Any]:
     """
     開盤晨報市場數據組合：
     - 美股四大核心指數 (^SOX, ^IXIC, ^GSPC, ^DJI)
     - 美股資金與避險情緒指標 (^VIX, ^TNX, DX-Y.NYB)
     - 台積電 ADR (TSM) - 作為台股開盤重要領航
+    - 美股核心權值盤後／延長時段動態 (23/5 交易機制)
     - 美股 ETF 專屬專區 (旗艦大盤與主題公債 ETF)
     - 美股科技焦點股 (按族群分組)
     """
@@ -232,6 +290,7 @@ def get_morning_market_data() -> Dict[str, Any]:
 
     macro_sentiment = fetch_us_macro_sentiment()
     tsm_quote = fetch_ticker_quote("TSM", "台積電 ADR")
+    extended_hours = fetch_us_extended_hours()
     us_sectors = get_sector_quotes(market_filter="us")
     etf_groups = get_etf_quotes(market_filter="us")
 
@@ -239,6 +298,7 @@ def get_morning_market_data() -> Dict[str, Any]:
         "indices": indices_results,
         "macro_sentiment": macro_sentiment,
         "tsm_adr": tsm_quote,
+        "extended_hours": extended_hours,
         "etf_groups": etf_groups,
         "sector_groups": us_sectors,
     }
@@ -249,12 +309,14 @@ def get_wrap_market_data() -> Dict[str, Any]:
     盤後綜述市場數據組合：
     - 台灣加權指數 (^TWII)
     - 台股三大法人買賣超金額 (外資、投信、自營商、合計)
+    - 美股核心指標盤前／延長時段即時動向 (23/5 交易機制)
     - 台股 ETF 專屬獨立專區 (核心被動與主動管理 ETF)
     - 台股熱門個股 (按產業族群分組: 載板、PCB、CCL、AI代工、散熱等)
     - 美股代表指數作為晚間前瞻
     """
     tw_index = fetch_ticker_quote("^TWII", "加權指數")
     institutional = fetch_tw_institutional_investors()
+    extended_hours = fetch_us_extended_hours()
     tw_sectors = get_sector_quotes(market_filter="tw")
     etf_groups = get_etf_quotes(market_filter="tw")
 
@@ -265,6 +327,7 @@ def get_wrap_market_data() -> Dict[str, Any]:
     return {
         "tw_index": tw_index,
         "institutional": institutional,
+        "extended_hours": extended_hours,
         "etf_groups": etf_groups,
         "sector_groups": tw_sectors,
         "us_preview": us_preview,

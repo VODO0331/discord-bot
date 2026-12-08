@@ -206,6 +206,13 @@ def summarize_morning(market_data: Dict[str, Any], top_articles: List[Dict[str, 
         macro_lines.append(f"- {m['name']}: {m['price']} ({m_sign}{m['change_percent']}%)")
     macro_section = "\n".join(macro_lines) if macro_lines else "（暫無即時數據）"
 
+    # 整理美股重點權值延長時段 (盤後/盤前) 異動
+    ext_lines = []
+    for e in market_data.get("extended_hours", []):
+        e_sign = "+" if e.get("change_percent", 0) >= 0 else ""
+        ext_lines.append(f"- {e['name']} ({e['symbol']}) {e['session']}: ${e['price']} ({e_sign}{e['change_percent']}%)")
+    ext_section = "\n".join(ext_lines) if ext_lines else "（目前無延長時段異動數據）"
+
     articles_text = ""
     for idx, art in enumerate(top_articles[:3], 1):
         articles_text += f"{idx}. 【{art.get('source')}】{art.get('title')}\n"
@@ -220,12 +227,15 @@ def summarize_morning(market_data: Dict[str, Any], top_articles: List[Dict[str, 
 【美股資金與機構風險情緒指標】
 {macro_section}
 
+【美股重點權值延長時段（盤後／盤前）即時動向】
+{ext_section}
+
 【精選產業焦點新聞】
 {articles_text}
 
 請以繁體中文撰寫，包含以下三個結構化段落（精簡俐落，採用 Markdown 條列格式）：
-1. 🌐 **隔夜美股動態與資金情緒**：總結美股指數漲跌主因，並結合 VIX 恐慌指數、美債殖利率與美元指數，判讀機構資金是風險偏好進場 (Risk-On) 還是避險撤退 (Risk-Off)。
-2. 🇹🇼 **台股開盤前瞻與重要指標**：以台積電 ADR 表現與國際半導體走勢，客觀前瞻今日台股加權指數與電子權值股開盤可能氣氛。
+1. 🌐 **隔夜美股動態與資金情緒**：總結美股指數漲跌主因，結合 VIX、美債殖利率與美元指數判讀資金流向，並點出盤後／延長時段若有明顯異動之權值股。
+2. 🇹🇼 **台股開盤前瞻與重要指標**：以台積電 ADR（含延長時段表現）與國際半導體走勢，客觀前瞻今日台股加權指數與電子權值股開盤可能氣氛。
 3. 🔍 **今日焦點關鍵事件**：挑選 1-2 則最關鍵焦點提點。
 
 字數控制在 250~380 字之間，語氣專業客觀。
@@ -271,6 +281,13 @@ def summarize_wrap(market_data: Dict[str, Any], top_articles: List[Dict[str, Any
     else:
         inst_line = "（今日證交所三大法人數據尚未更新或擷取異常）"
 
+    # 整理美股重點指標盤前／延長時段即時動向
+    ext_lines = []
+    for e in market_data.get("extended_hours", []):
+        e_sign = "+" if e.get("change_percent", 0) >= 0 else ""
+        ext_lines.append(f"- {e['name']} ({e['symbol']}) {e['session']}: ${e['price']} ({e_sign}{e['change_percent']}%)")
+    ext_section = "\n".join(ext_lines) if ext_lines else "（目前無美股延長時段報價）"
+
     articles_text = ""
     for idx, art in enumerate(top_articles[:3], 1):
         articles_text += f"{idx}. 【{art.get('source')}】{art.get('title')}\n"
@@ -284,13 +301,16 @@ def summarize_wrap(market_data: Dict[str, Any], top_articles: List[Dict[str, Any
 【今日三大法人買賣超籌碼動向】
 {inst_line}
 
+【美股重點指標盤前／延長時段即時動向】
+{ext_section}
+
 【今日焦點動態】
 {articles_text}
 
 請以繁體中文撰寫，包含以下三個段落（精簡條列）：
 1. 📊 **台股盤後結構與三大法人籌碼研判**：結合加權指數漲跌與外資、投信、自營商實際買賣超金額，明確解讀今日是「土洋對作」、「法人同步偏多」還是「主力資金調節偏空」。
 2. 💡 **族群脈絡與焦點新聞**：結合今日新聞歸納資金聚焦重點與供應鏈焦點。
-3. 🇺🇸 **今晚美股開盤前瞻**：提醒今晚美股開盤重點關注指標（如期指、財報或經濟數據）。
+3. 🇺🇸 **今晚美股開盤前瞻**：結合上述美股盤前／延長時段指標股表現，提醒今晚美股開盤重點關注方向。
 
 字數控制在 250~380 字之間，客觀專業。
 """

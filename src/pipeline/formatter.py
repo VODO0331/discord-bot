@@ -231,6 +231,25 @@ def format_morning_embed(market_data: Dict[str, Any], ai_summary: str) -> Dict[s
             "inline": False,
         })
 
+    # 2.5 美股重點權值延長時段 (盤後/盤前) 異動專區 (對應 23/5 全天候交易)
+    ext_items = market_data.get("extended_hours", [])
+    if ext_items:
+        ext_lines = []
+        session_label = ext_items[0].get("session", "延長時段")
+        for item in ext_items:
+            e_pct = item.get("change_percent", 0.0)
+            e_sign = "+" if e_pct >= 0 else ""
+            e_icon = "🟢" if item.get("is_up") else "🔴"
+            hot_tag = " 🔥" if abs(e_pct) >= 2.0 else ""
+            ext_lines.append(
+                f"{e_icon} **{item['name']} ({item['symbol']})**: `${item['price']}` ({e_sign}{e_pct}%){hot_tag}"
+            )
+        fields.append({
+            "name": f"🌙 美股核心權值{session_label}即時動向 (23/5 延長交易)",
+            "value": "\n".join(ext_lines)[:1024],
+            "inline": False,
+        })
+
     # 3. 專屬獨立美股 ETF 專區 (置頂於個股族群之前，旗艦大盤與主題策略分組並列)
     etf_groups = market_data.get("etf_groups", [])
     if etf_groups:
@@ -412,6 +431,25 @@ def format_wrap_embed(market_data: Dict[str, Any], ai_summary: str) -> Dict[str,
     })
     if inst_field:
         fields.append(inst_field)
+
+    # 美股核心權值盤前／延長時段即時動向 (對應 23/5 交易機制，提供晚間美股開盤前瞻)
+    ext_items = market_data.get("extended_hours", [])
+    if ext_items:
+        ext_lines = []
+        session_label = ext_items[0].get("session", "延長時段")
+        for item in ext_items:
+            e_pct = item.get("change_percent", 0.0)
+            e_sign = "+" if e_pct >= 0 else ""
+            e_icon = "🟢" if item.get("is_up") else "🔴"
+            hot_tag = " 🔥" if abs(e_pct) >= 2.0 else ""
+            ext_lines.append(
+                f"{e_icon} **{item['name']} ({item['symbol']})**: `${item['price']}` ({e_sign}{e_pct}%){hot_tag}"
+            )
+        fields.append({
+            "name": f"🌙 美股核心指標{session_label}即時前瞻 (23/5 延長交易)",
+            "value": "\n".join(ext_lines)[:1024],
+            "inline": False,
+        })
 
     # 2. 專屬獨立 ETF 監控專區 (置頂於個股族群之前，主動與被動獨立並列)
     etf_groups = market_data.get("etf_groups", [])
