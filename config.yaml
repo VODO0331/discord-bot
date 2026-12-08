@@ -11,6 +11,27 @@ watchlist:
     - symbol: "^DJI"
       name: "道瓊工業"
 
+  # 美股 23/5 延長時段 (盤前/盤後) 重點追蹤名單
+  us_extended_hours:
+    - symbol: "TSM"
+      name: "台積電 ADR"
+    - symbol: "NVDA"
+      name: "輝達"
+    - symbol: "ANT"
+      name: "Anthropic"
+    - symbol: "AAPL"
+      name: "蘋果"
+    - symbol: "MSFT"
+      name: "微軟"
+    - symbol: "AVGO"
+      name: "博通"
+    - symbol: "AMD"
+      name: "超微"
+    - symbol: "META"
+      name: "Meta"
+    - symbol: "TSLA"
+      name: "特斯拉"
+
   # ------------------ ETF 專屬獨立監控專區 (置頂於個股之前，主被動分開) ------------------
   etf_sectors:
     - name: "核心被動型 ETF"

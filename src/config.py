@@ -29,6 +29,8 @@ class AppConfig:
 
         watchlist = raw_yaml.get("watchlist", {})
         self.us_indices: List[Dict[str, str]] = watchlist.get("us_indices", [])
+        # 美股延長時段重點追蹤名單
+        self.us_extended_hours: List[Dict[str, str]] = watchlist.get("us_extended_hours", [])
         
         # 產業分類觀察名單
         self.industry_sectors: List[Dict[str, Any]] = watchlist.get("industry_sectors", [])

@@ -224,16 +224,23 @@ def fetch_us_extended_hours(
     對應美股 23/5 全天候交易機制，補強常規盤官方收盤價外的即時波動。
     """
     if targets is None:
-        targets = [
-            ("TSM", "台積電 ADR"),
-            ("NVDA", "輝達"),
-            ("AAPL", "蘋果"),
-            ("MSFT", "微軟"),
-            ("AVGO", "博通"),
-            ("AMD", "超微"),
-            ("META", "Meta"),
-            ("TSLA", "特斯拉"),
-        ]
+        if config.us_extended_hours:
+            targets = [
+                (item["symbol"], item.get("name", item["symbol"]))
+                for item in config.us_extended_hours
+            ]
+        else:
+            targets = [
+                ("TSM", "台積電 ADR"),
+                ("NVDA", "輝達"),
+                ("ANT", "Anthropic"),
+                ("AAPL", "蘋果"),
+                ("MSFT", "微軟"),
+                ("AVGO", "博通"),
+                ("AMD", "超微"),
+                ("META", "Meta"),
+                ("TSLA", "特斯拉"),
+            ]
 
     results: List[Dict[str, Any]] = []
     for sym, name in targets:
