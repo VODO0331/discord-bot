@@ -3,7 +3,12 @@ name: 美股內部人交易監控 (Insider Monitor)
 on:
   schedule:
     - cron: "15 2 * * 2-6"  # 週二至週六 UTC 02:15 (台灣時間 10:15，美股盤後 SEC Form 4 申報匯總完成，避開整點尖峰)
-  workflow_dispatch:        # 支援手動觸發
+  workflow_dispatch:        # 支援手動觸發與外部精準排程觸發
+    inputs:
+      force:
+        description: "是否強制發送（忽略重複防呆）"
+        required: false
+        default: "true"
 
 jobs:
   insider_monitor:
@@ -33,7 +38,7 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.force }}" != "false" ]; then
             python main.py --mode insider --force
           else
             python main.py --mode insider
