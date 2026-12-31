@@ -191,7 +191,7 @@ def handle_morning_mode(dry_run: bool = False, force: bool = False):
             card_bytes = None
             image_filename = None
 
-    # 5. 卡片排版（若成功產出圖卡且啟用極簡模式，僅保留精簡重點並嵌入附件圖卡）
+    # 5. 卡片排版（若成功產出圖卡且啟用極簡模式，僅保留精簡重點並由下方獨立大圖附檔呈現行情）
     payload = format_morning_embed(market_data, ai_summary, image_filename=image_filename)
 
     if dry_run:
@@ -285,7 +285,7 @@ def handle_wrap_mode(dry_run: bool = False, force: bool = False):
             card_bytes = None
             image_filename = None
 
-    # 5. 卡片排版（若成功產出圖卡且啟用極簡模式，僅保留精簡重點並嵌入附件圖卡）
+    # 5. 卡片排版（若成功產出圖卡且啟用極簡模式，僅保留精簡重點並由下方獨立大圖附檔呈現行情）
     payload = format_wrap_embed(market_data, ai_summary, image_filename=image_filename)
 
     if dry_run:

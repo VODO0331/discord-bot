@@ -55,7 +55,9 @@ def dispatch_webhook(
     """
     發送 Webhook 請求至 Discord。
     - 當 image_bytes 為 None 時，使用原本純 JSON POST（完全相容 alert / weekly / insider）。
-    - 當提供 image_bytes 時，使用 Discord 標準 multipart/form-data 夾帶 payload_json 與 files[0] 圖片。
+    - 當提供 image_bytes 時，使用 Discord 標準 multipart/form-data 夾帶 payload_json 與 files[0] 圖片；
+      當 Embed 內不引用 attachment:// 時，Discord 會原生將 files[0] 以完整寬度獨立大圖附檔呈現於 Embed 正下方，
+      避免被壓縮在 Embed 窄框內。
     若回傳狀態碼為 200 或 204 視為成功；遇到連線異常或 5xx / 429 錯誤時進行指數退避重試。
     """
     webhook_url = get_webhook_url_for_mode(mode)

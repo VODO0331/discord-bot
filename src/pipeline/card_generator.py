@@ -1,9 +1,10 @@
 """
 每日股市視覺圖卡生成模組 (src/pipeline/card_generator.py)
 採用混合架構：
-1. 主路徑：直連 Google Gemini Nano Banana Interactions REST API 產出 3:4 重點資訊圖卡。
+1. 主路徑：直連 Google Gemini Nano Banana Interactions REST API 產出 3:2 橫式寬版資訊圖卡。
 2. 保底主力：若 API 為免費層無產圖額度 (429)、權限不足 (403) 或超時，自動無縫降級至
-   本機 Python / Pillow 高質感深色金融儀表板渲染器（900x1200、2x 超取樣抗鋸齒、零 Emoji 方塊）。
+   本機 Python / Pillow 高質感深色金融雙欄儀表板渲染器（1600x1060、2x 超取樣抗鋸齒、
+   大字體高可讀性、台灣股市「紅漲綠跌」配色、零 Emoji 方塊）。
 3. 安全降級：若停用本機保底或繪圖發生未預期異常，回傳 None 讓系統安全降級回文字 Embed，絕不中斷管線。
 """
 
@@ -43,15 +44,15 @@ DEFAULT_NANO_BANANA_FALLBACK_MODELS = [
 # 延長時段優先展示之核心權值股代號
 PRIORITY_EXTENDED_SYMBOLS = ["TSM", "NVDA", "ANT"]
 
-# 本機 Pillow 渲染畫布規格（3:4 直式，以 2x 超取樣繪製後降採樣至 900x1200 確保極致銳利）
-CARD_WIDTH = 900
-CARD_HEIGHT = 1200
+# 本機 Pillow 渲染畫布規格（3:2 橫式寬版 1600x1060，最適合 Discord 獨立附檔大圖顯示；以 2x 超取樣降採樣確保極致銳利）
+CARD_WIDTH = 1600
+CARD_HEIGHT = 1060
 SUPERSAMPLE_SCALE = 2
 
 # 台灣星期中文對照
 WEEKDAY_ZH = ["週一", "週二", "週三", "週四", "週五", "週六", "週日"]
 
-# 一般深色金融儀表板配色（統一採用台灣股市「紅漲綠跌」配色語意）
+# 一般深色金融儀表板配色（統一採用台灣股市「紅漲綠跌」視覺語意）
 THEME_NORMAL = {
     "bg": "#0D1117",
     "card": "#161B22",
@@ -59,8 +60,8 @@ THEME_NORMAL = {
     "border": "#30363D",
     "divider": "#262D37",
     "text_primary": "#F0F6FC",
-    "text_secondary": "#9BA6B2",
-    "text_muted": "#6E7681",
+    "text_secondary": "#B6C2CF",
+    "text_muted": "#7D8590",
     # 台股紅：上漲／偏多／買超／強勢領漲
     "up": "#FF5252",
     "up_bg": "#3A1B1E",
@@ -91,8 +92,8 @@ THEME_PANIC = {
     "border": "#2E3440",
     "divider": "#272C36",
     "text_primary": "#E5E7EB",
-    "text_secondary": "#9CA3AF",
-    "text_muted": "#6B7280",
+    "text_secondary": "#B0B7C3",
+    "text_muted": "#767F8D",
     # 沉穩暗紅：逆勢上漲／買超
     "up": "#F87171",
     "up_bg": "#321C1F",
@@ -166,13 +167,11 @@ def _clean_text_for_card(text: str) -> str:
 
 
 def _shorten_sector_name(name: str, max_chars: int = 16) -> str:
-    """精簡產業族群名稱以利圖卡橫向排版，避免冗長括號文字"""
+    """精簡產業族群名稱以利圖卡橫向排版，避免冗長市場括號文字"""
     cleaned = _clean_text_for_card(name)
-    # 去除尾端市場標記如 (美股)
     cleaned = re.sub(r"\s*[（(]美股[)）]", "", cleaned).strip()
     if len(cleaned) <= max_chars:
         return cleaned
-    # 嘗試移除括號補充說明
     no_paren = re.sub(r"\s*[（(][^()（）]+[)）]", "", cleaned).strip()
     if no_paren and len(no_paren) <= max_chars:
         return no_paren
@@ -222,10 +221,33 @@ def _fmt_yi(val: Any) -> str:
     return f"{sign}{num:,.2f} 億"
 
 
+def _macro_signal_hint(symbol: str, price: float, change_pct: float) -> str:
+    """依總經風險指標數值與漲跌提供一句精簡市場解讀"""
+    if symbol == "^VIX":
+        if price >= 25:
+            return "恐慌升溫・留意震盪"
+        if price >= 18:
+            return "波動警戒・中性觀望"
+        return "低波動・風險偏好佳"
+    if symbol == "^TNX":
+        if change_pct > 0.3:
+            return "殖利率走揚・估值承壓"
+        if change_pct < -0.3:
+            return "殖利率回落・利好科技"
+        return "殖利率平穩・影響中性"
+    if symbol == "DX-Y.NYB":
+        if change_pct > 0.25:
+            return "美元偏強・資金保守"
+        if change_pct < -0.25:
+            return "美元回軟・有利熱錢"
+        return "美元橫盤・匯市平穩"
+    return "指標走揚偏逆風" if change_pct > 0 else "指標回落偏緩和"
+
+
 def _extract_ai_bullets(
     ai_summary: str,
     max_items: int = 3,
-    max_body_chars: int = 62,
+    max_body_chars: int = 140,
 ) -> List[Tuple[str, str]]:
     """
     將 AI 摘要字串提煉為最多 max_items 條「(精簡小標題, 精簡內文)」結構，
@@ -240,13 +262,11 @@ def _extract_ai_bullets(
 
     for raw in raw_lines:
         cleaned = _clean_text_for_card(raw)
-        # 移除行首條列編號如「1. 」「- 」「• 」
         cleaned = re.sub(r"^(?:[-•·▪▸▶]|(?:\d+[.)、]))\s*", "", cleaned).strip()
         if not cleaned or len(cleaned) < 4:
             continue
 
-        # 偵測「小標題：內文」格式
-        colon_match = re.match(r"^([^：:]{2,16})[：:]\s*(.+)$", cleaned)
+        colon_match = re.match(r"^([^：:]{2,18})[：:]\s*(.+)$", cleaned)
         if colon_match:
             heading = colon_match.group(1).strip()
             body = colon_match.group(2).strip()
@@ -254,8 +274,7 @@ def _extract_ai_bullets(
                 body = body[: max_body_chars - 1].rstrip("，、； ") + "…"
             items.append((heading, body))
             pending_heading = None
-        elif len(cleaned) <= 16 and not any(p in cleaned for p in ("。", "，", "！")):
-            # 獨立標題行，暫存待與下一行合併
+        elif len(cleaned) <= 18 and not any(p in cleaned for p in ("。", "，", "！")):
             pending_heading = cleaned
         else:
             heading = pending_heading or f"重點 {len(items) + 1}"
@@ -268,7 +287,6 @@ def _extract_ai_bullets(
         if len(items) >= max_items:
             break
 
-    # 若原本整段為無換行長文，按句號切分保底
     if not items:
         flat = _clean_text_for_card(ai_summary)
         sentences = [s.strip() for s in re.split(r"[。！？]", flat) if len(s.strip()) >= 8]
@@ -299,14 +317,12 @@ def _select_extended_highlights(
     selected: List[Dict[str, Any]] = []
     seen = set()
 
-    # 1. 優先放入核心追蹤標的 (TSM, NVDA, ANT)
     by_symbol = {str(item["symbol"]).upper(): item for item in valid}
     for sym in PRIORITY_EXTENDED_SYMBOLS:
         if sym in by_symbol and sym not in seen:
             selected.append(by_symbol[sym])
             seen.add(sym)
 
-    # 2. 其餘標的依波動幅度由大至小補齊
     remaining = [
         item for item in valid
         if str(item["symbol"]).upper() not in seen
@@ -358,7 +374,7 @@ def _fallback_us_movers_from_sectors(
 def _rank_sectors(sector_groups: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """
     計算各產業族群平均漲跌幅，並回傳 (強勢 Top 3, 弱勢 Top 3)。
-    僅統計有效報價成分股，避免異常值失真。
+    僅統計有效報價成分股；族群數量少於 6 時依正負漲跌幅分流避免誤置。
     """
     ranked: List[Dict[str, Any]] = []
     for grp in sector_groups or []:
@@ -378,10 +394,8 @@ def _rank_sectors(sector_groups: List[Dict[str, Any]]) -> Tuple[List[Dict[str, A
     ranked.sort(key=lambda x: x["avg_pct"], reverse=True)
     if len(ranked) >= 6:
         top_strong = ranked[:3]
-        # 弱勢族群取最末 3 名並由最弱排至次弱
         top_weak = list(reversed(ranked[-3:]))
     else:
-        # 族群數量少於 6 時依正負漲跌幅分流，避免將下跌族群誤放進強勢領漲欄
         positives = [s for s in ranked if s["avg_pct"] >= 0]
         negatives = [s for s in ranked if s["avg_pct"] < 0]
         top_strong = positives[:3]
@@ -397,7 +411,6 @@ def _distill_morning_data(
     """濃縮開盤晨報 (Morning Brief) 關鍵數據結構"""
     date_iso, date_display = _get_tw_date_label()
 
-    # 美股四大指數（最多取 4 筆）
     raw_indices = (market_data.get("indices") or [])[:4]
     indices: List[Dict[str, Any]] = []
     total_pct = 0.0
@@ -408,12 +421,12 @@ def _distill_morning_data(
             "symbol": str(idx.get("symbol", "")).lstrip("^"),
             "name": _clean_text_for_card(idx.get("name", idx.get("symbol", ""))),
             "price": float(idx.get("price", 0.0)),
+            "change": float(idx.get("change", 0.0)),
             "change_percent": pct,
             "is_up": pct >= 0,
             "status": idx.get("status", "ok"),
         })
 
-    # 台積電 ADR
     raw_tsm = market_data.get("tsm_adr") or {}
     tsm_adr: Optional[Dict[str, Any]] = None
     if raw_tsm and raw_tsm.get("status") == "ok":
@@ -427,10 +440,10 @@ def _distill_morning_data(
             "is_up": t_pct >= 0,
         }
 
-    # 資金與風險情緒（VIX / 美債10Y / DXY）
     macro_list: List[Dict[str, Any]] = []
     for m in (market_data.get("macro_sentiment") or [])[:3]:
         sym = str(m.get("symbol", ""))
+        m_price = float(m.get("price", 0.0))
         m_pct = float(m.get("change_percent", 0.0))
         label_map = {
             "^VIX": "恐慌指數 VIX",
@@ -440,13 +453,13 @@ def _distill_morning_data(
         macro_list.append({
             "symbol": sym,
             "name": label_map.get(sym, _clean_text_for_card(m.get("name", sym))),
-            "price": float(m.get("price", 0.0)),
+            "price": m_price,
             "suffix": "%" if sym == "^TNX" else "",
             "change_percent": m_pct,
             "is_up": m_pct >= 0,
+            "hint": _macro_signal_hint(sym, m_price, m_pct),
         })
 
-    # 延長時段焦點（國喪避難模式隱藏個股明細）
     ext_items: List[Dict[str, Any]] = []
     ext_section_title = "美股 23/5 延長時段焦點"
     ext_session_tag = "延長交易"
@@ -465,7 +478,6 @@ def _distill_morning_data(
                     "is_hot": abs(e_pct) >= 2.0,
                 })
         else:
-            # 延長時段無即時數據時，改顯示美股核心權值收盤亮點
             fallback_movers = _fallback_us_movers_from_sectors(
                 market_data.get("sector_groups") or [], limit=6
             )
@@ -482,7 +494,7 @@ def _distill_morning_data(
                     "is_hot": abs(q_pct) >= 2.5,
                 })
 
-    ai_bullets = _extract_ai_bullets(ai_summary, max_items=3, max_body_chars=120)
+    ai_bullets = _extract_ai_bullets(ai_summary, max_items=3, max_body_chars=140)
     if not ai_bullets:
         ai_bullets = [
             ("隔夜美股觀察", "美股指數波動整理，聚焦半導體與大型科技權值股表現。"),
@@ -513,7 +525,6 @@ def _distill_wrap_data(
     """濃縮盤後綜述 (Market Wrap) 關鍵數據結構"""
     date_iso, date_display = _get_tw_date_label()
 
-    # 台灣加權指數
     raw_tw = market_data.get("tw_index") or {}
     tw_pct = float(raw_tw.get("change_percent", 0.0))
     tw_change = float(raw_tw.get("change", 0.0))
@@ -525,7 +536,6 @@ def _distill_wrap_data(
         "status": raw_tw.get("status", "ok"),
     }
 
-    # 三大法人買賣超
     raw_inst = market_data.get("institutional") or {}
     institutional: Optional[Dict[str, Any]] = None
     if raw_inst and raw_inst.get("status") == "ok":
@@ -539,7 +549,6 @@ def _distill_wrap_data(
             "total": float(raw_inst.get("total", 0.0)),
         }
 
-    # 強弱產業族群與美股盤前（國喪避難模式隱藏族群與個股明細）
     strong_sectors: List[Dict[str, Any]] = []
     weak_sectors: List[Dict[str, Any]] = []
     us_premarket: List[Dict[str, Any]] = []
@@ -562,10 +571,9 @@ def _distill_wrap_data(
                     "is_up": e_pct >= 0,
                 })
         else:
-            # 盤前暫無報價時，改以 us_preview 美股代表指數作為晚間前瞻
             us_section_title = "美股核心指數晚間前瞻"
             us_session_tag = "前日收盤參考"
-            for idx in (market_data.get("us_preview") or [])[:3]:
+            for idx in (market_data.get("us_preview") or [])[:4]:
                 if idx.get("status") == "ok":
                     i_pct = float(idx.get("change_percent", 0.0))
                     us_premarket.append({
@@ -577,7 +585,7 @@ def _distill_wrap_data(
                         "is_up": i_pct >= 0,
                     })
 
-    ai_bullets = _extract_ai_bullets(ai_summary, max_items=3, max_body_chars=120)
+    ai_bullets = _extract_ai_bullets(ai_summary, max_items=3, max_body_chars=140)
     if not ai_bullets:
         ai_bullets = [
             ("盤後籌碼觀察", "台股收盤呈現類股輪動，持續追蹤外資與投信籌碼延續性。"),
@@ -607,7 +615,7 @@ def _distill_wrap_data(
 
 
 def _build_morning_prompt(digest: Dict[str, Any]) -> str:
-    """組裝開盤晨報 Nano Banana 正體中文資訊圖卡提示詞（總字數精簡至 80~100 字內）"""
+    """組裝開盤晨報 Nano Banana 3:2 橫式寬版正體中文提示詞（嚴格採用台灣股市紅漲綠跌）"""
     idx_lines = [
         f"{item['name']} {_fmt_price(item['price'])} ({_fmt_pct(item['change_percent'])})"
         for item in digest["indices"]
@@ -627,38 +635,37 @@ def _build_morning_prompt(digest: Dict[str, Any]) -> str:
 
     if digest["is_panic"]:
         return (
-            "請設計一張直式 3:4 深炭黑（#111318）極簡默哀金融避難通報圖卡，風格莊嚴克制，灰白文字搭配沉重琥珀警示框，"
+            "請設計一張橫式寬版 3:2 雙欄深炭黑（#111318）極簡默哀金融避難通報圖卡，風格莊嚴克制，灰白大字搭配沉重琥珀警示框，"
             "數據遵循台灣股市配色「紅漲綠跌」（大跌數據使用沉穩暗綠色、上漲使用暗紅色），"
-            "所有中文嚴格使用台灣正體中文（繁體字）與現代清晰無襯線粗黑體，逐字精準渲染以下數據，絕不額外編造或顯示個股清單：\n\n"
+            "所有中文嚴格使用台灣正體中文（繁體字）與大字號現代無襯線粗黑體，逐字精準渲染以下數據，絕不額外編造或顯示個股清單：\n\n"
             f"【標題】台股開盤晨報・緊急避難模式 ({digest['date_iso']})\n"
-            f"【隔夜美股重災區】{' / '.join(idx_lines)}\n"
-            f"【風向球】{tsm_line}\n"
-            f"【避險情緒】{macro_line}\n"
-            f"【AI 摘要】\n{bullets_text}\n"
-            "【避難提示】已封存個股明細，少看少痛，深呼吸控管風險。\n"
-            "版面留白充裕、最多四個圓角深色卡片區塊、無雜訊、字跡銳利清楚。"
+            f"【左欄－隔夜美股重災區】{' / '.join(idx_lines)}\n"
+            f"【左欄－風向球與避險】{tsm_line}｜{macro_line}\n"
+            f"【左欄－AI 重挫解讀】\n{bullets_text}\n"
+            "【右欄－避難提示】已封存個股明細，少看少痛，深呼吸控管風險。\n"
+            "版面留白充裕、大字清晰好讀、適合電腦與手機寬幅預覽。"
         )
 
     ext_line = "｜".join(
         f"{e['symbol']} {_fmt_pct(e['change_percent'])}"
-        for e in digest["extended_items"][:5]
+        for e in digest["extended_items"][:6]
     )
     return (
-        "請設計一張直式 3:4 深色現代金融儀表板資訊圖卡（背景 #0D1117、圓角卡片 #161B22；"
+        "請設計一張橫式寬版 3:2 雙欄深色現代金融儀表板資訊圖卡（背景 #0D1117、圓角卡片 #161B22；"
         "嚴格採用台灣股市配色「紅漲綠跌」：上漲與偏多使用紅色 #FF5252、下跌與偏空使用綠色 #2ECC71、重點標籤金色 #F59E0B），"
-        "所有中文嚴格使用台灣正體中文（繁體字）與清晰現代粗黑體（Sans-serif），逐字精準呈現以下數字與正負號，不可錯字或增添未提供之個股：\n\n"
+        "所有中文嚴格使用台灣正體中文（繁體字）與大字號現代粗黑體（Sans-serif），逐字精準呈現以下數字與正負號，不可錯字或增添未提供之個股：\n\n"
         f"【標題】台股開盤晨報 ({digest['date_iso']})\n"
-        f"【美股四大指數】{' / '.join(idx_lines)}\n"
-        f"【台積電前瞻】{tsm_line}\n"
-        f"【風險情緒】{macro_line}\n"
-        f"【{digest['extended_title']}】{ext_line}\n"
-        f"【AI 開盤重點】\n{bullets_text}\n"
-        "版面層次清晰、卡片留白適中、手機與桌面皆易讀、頁尾附小字「僅供研究參考，不構成投資建議」。"
+        f"【左欄－美股四大指數】{' / '.join(idx_lines)}\n"
+        f"【左欄－台積電前瞻】{tsm_line}\n"
+        f"【左欄－風險情緒】{macro_line}\n"
+        f"【右欄－{digest['extended_title']}】{ext_line}\n"
+        f"【右欄－AI 開盤重點】\n{bullets_text}\n"
+        "雙欄配置清晰、大字體高對比、適合 Discord 寬幅大圖直覺閱讀、頁尾附小字「僅供研究參考，不構成投資建議」。"
     )
 
 
 def _build_wrap_prompt(digest: Dict[str, Any]) -> str:
-    """組裝盤後綜述 Nano Banana 正體中文資訊圖卡提示詞（總字數精簡至 80~100 字內）"""
+    """組裝盤後綜述 Nano Banana 3:2 橫式寬版正體中文提示詞（嚴格採用台灣股市紅漲綠跌）"""
     tw = digest["tw_index"]
     tw_sign = "+" if tw["change"] > 0 else ""
     tw_line = f"加權指數 {_fmt_price(tw['price'])} ({tw_sign}{tw['change']:.1f}點 / {_fmt_pct(tw['change_percent'])})"
@@ -678,15 +685,15 @@ def _build_wrap_prompt(digest: Dict[str, Any]) -> str:
 
     if digest["is_panic"]:
         return (
-            "請設計一張直式 3:4 深炭黑（#111318）極簡默哀金融災情避難圖卡，風格沉穩莊嚴，灰白文字配沉重琥珀警示框，"
+            "請設計一張橫式寬版 3:2 雙欄深炭黑（#111318）極簡默哀金融災情避難圖卡，風格沉穩莊嚴，灰白大字配沉重琥珀警示框，"
             "數據遵循台灣股市配色「紅漲綠跌」（重挫下跌與賣超使用沉穩暗綠色、逆勢買超使用暗紅色），"
-            "所有中文嚴格使用台灣正體中文（繁體字）與清晰現代無襯線粗黑體，逐字精準渲染以下數據，嚴禁顯示個股或族群明細：\n\n"
+            "所有中文嚴格使用台灣正體中文（繁體字）與大字號現代無襯線粗黑體，逐字精準渲染以下數據，嚴禁顯示個股或族群明細：\n\n"
             f"【標題】台股盤後綜述・休市默哀避難 ({digest['date_iso']})\n"
-            f"【今日災情】{tw_line}\n"
-            f"【三大法人】{inst_line}\n"
-            f"【AI 盤後解讀】\n{bullets_text}\n"
-            "【避難指南】已封存個股與族群明細，暫別看盤，穩住心態明日再戰。\n"
-            "版面留白充裕、最多四個圓角深炭色卡片區塊、文字清晰銳利無雜訊。"
+            f"【左欄－今日災情】{tw_line}\n"
+            f"【左欄－三大法人】{inst_line}\n"
+            f"【左欄－AI 盤後解讀】\n{bullets_text}\n"
+            "【右欄－避難指南】已封存個股與族群明細，暫別看盤，穩住心態明日再戰。\n"
+            "版面留白充裕、雙欄大字清晰銳利無雜訊。"
         )
 
     strong_line = "、".join(
@@ -696,20 +703,20 @@ def _build_wrap_prompt(digest: Dict[str, Any]) -> str:
         f"{s['name']}({_fmt_pct(s['avg_pct'])})" for s in digest["weak_sectors"][:3]
     )
     us_line = "｜".join(
-        f"{u['symbol']} {_fmt_pct(u['change_percent'])}" for u in digest["us_premarket"][:3]
+        f"{u['symbol']} {_fmt_pct(u['change_percent'])}" for u in digest["us_premarket"][:4]
     )
     return (
-        "請設計一張直式 3:4 深色現代金融儀表板資訊圖卡（背景 #0D1117、圓角卡片 #161B22；"
+        "請設計一張橫式寬版 3:2 雙欄深色現代金融儀表板資訊圖卡（背景 #0D1117、圓角卡片 #161B22；"
         "嚴格採用台灣股市配色「紅漲綠跌」：上漲與買超使用紅色 #FF5252、下跌與賣超使用綠色 #2ECC71、重點標籤金色 #F59E0B），"
-        "所有中文嚴格使用台灣正體中文（繁體字）與清晰現代粗黑體（Sans-serif），逐字精準呈現所有數字與正負號，切勿自行擴充個股清單：\n\n"
+        "所有中文嚴格使用台灣正體中文（繁體字）與大字號現代粗黑體（Sans-serif），逐字精準呈現所有數字與正負號，切勿自行擴充個股清單：\n\n"
         f"【標題】台股盤後綜述 ({digest['date_iso']})\n"
-        f"【大盤收盤】{tw_line}\n"
-        f"【三大法人】{inst_line}\n"
-        f"【強勢族群】{strong_line}\n"
-        f"【弱勢族群】{weak_line}\n"
-        f"【{digest['us_title']}】{us_line}\n"
-        f"【AI 盤後重點】\n{bullets_text}\n"
-        "版面精煉有層次、卡片留白充裕、適合手機與桌面閱讀、頁尾附小字「僅供研究參考，不構成投資建議」。"
+        f"【左欄－大盤收盤】{tw_line}\n"
+        f"【左欄－三大法人】{inst_line}\n"
+        f"【左欄－強勢族群】{strong_line}\n"
+        f"【左欄－弱勢族群】{weak_line}\n"
+        f"【右欄－{digest['us_title']}】{us_line}\n"
+        f"【右欄－AI 盤後重點】\n{bullets_text}\n"
+        "雙欄大字版面清晰、適合 Discord 寬幅大圖直覺閱讀、頁尾附小字「僅供研究參考，不構成投資建議」。"
     )
 
 
@@ -726,7 +733,6 @@ def _extract_image_from_interaction(response_json: Dict[str, Any]) -> Optional[b
             if item.get("type") == "image" and item.get("data"):
                 image_b64 = item["data"]
 
-    # 備援：若回應使用頂層 outputs 結構亦一併相容
     if not image_b64:
         for item in response_json.get("outputs", []):
             if item.get("type") == "image" and item.get("data"):
@@ -737,7 +743,6 @@ def _extract_image_from_interaction(response_json: Dict[str, Any]) -> Optional[b
 
     try:
         raw_bytes = base64.b64decode(image_b64)
-        # 驗證合法圖片檔頭（PNG / JPEG / WEBP）
         is_png = raw_bytes[:8] == b"\x89PNG\r\n\x1a\n"
         is_jpg = raw_bytes[:2] == b"\xff\xd8"
         is_webp = len(raw_bytes) >= 12 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP"
@@ -765,15 +770,14 @@ def _call_nano_banana_api(prompt: str) -> Optional[bytes]:
         return None
 
     primary_model = str(getattr(config, "daily_card_model", "gemini-nano-banana-2.1")).strip()
-    aspect_ratio = str(getattr(config, "daily_card_aspect_ratio", "3:4")).strip()
+    aspect_ratio = str(getattr(config, "daily_card_aspect_ratio", "3:2")).strip()
     if aspect_ratio not in SUPPORTED_ASPECT_RATIOS:
-        logger.warning(f"不支援的圖卡長寬比 '{aspect_ratio}'，自動改採預設 '3:4'")
-        aspect_ratio = "3:4"
+        logger.warning(f"不支援的圖卡長寬比 '{aspect_ratio}'，自動改採預設 '3:2'")
+        aspect_ratio = "3:2"
 
     raw_size = str(getattr(config, "daily_card_image_size", "1K")).strip().upper()
     image_size = raw_size if raw_size in {"1K", "2K", "4K", "8K"} else "1K"
 
-    # 組裝不重複之候選模型備援鏈
     candidate_models: List[str] = []
     for m in [primary_model] + DEFAULT_NANO_BANANA_FALLBACK_MODELS:
         if m and m not in candidate_models:
@@ -786,7 +790,6 @@ def _call_nano_banana_api(prompt: str) -> Optional[bytes]:
     }
 
     for model in candidate_models:
-        # 依不同模型能力動態調整合法端點與參數，避開官方地雷參數
         is_flash_lite = model == "gemini-3.1-flash-lite-image"
         is_nb3 = model == "gemini-nano-banana-3"
 
@@ -799,7 +802,6 @@ def _call_nano_banana_api(prompt: str) -> Optional[bytes]:
             "aspect_ratio": aspect_ratio,
             "image_size": model_size,
         }
-        # Nano Banana 3 於 v1beta 端點指定無損 PNG 輸出以確保中文筆畫清晰
         if is_nb3:
             response_format["mime_type"] = "image/png"
 
@@ -828,7 +830,6 @@ def _call_nano_banana_api(prompt: str) -> Optional[bytes]:
                 logger.warning(
                     f"⚠️ Nano Banana ({model}) 回傳 HTTP {resp.status_code}: {snippet}"
                 )
-                # 若明確為 Free Tier 零額度或金鑰無效，提前記錄並嘗試後續備援
                 if resp.status_code in (401, 403):
                     logger.warning("偵測到 API 金鑰權限不足，停止重試其餘 Nano Banana 模型")
                     break
@@ -844,7 +845,7 @@ def _call_nano_banana_api(prompt: str) -> Optional[bytes]:
 
 
 # =============================================================================
-# 保底主力：本機 Python / Pillow 高質感深色金融圖卡渲染器 (900x1200)
+# 保底主力：本機 Python / Pillow 高質感深色金融雙欄儀表板渲染器 (1600x1060)
 # =============================================================================
 
 
@@ -868,7 +869,6 @@ def _find_best_ttc_index(font_path: str, weight: str) -> int:
             break
 
         score = 0
-        # 強烈優先正體中文 (TC / Traditional)
         if " tc" in fam_l or fam_l.endswith("tc") or "traditional" in fam_l:
             score += 100
         elif " hk" in fam_l or fam_l.endswith("hk"):
@@ -878,7 +878,6 @@ def _find_best_ttc_index(font_path: str, weight: str) -> int:
         elif "cjk" in fam_l or "heiti" in fam_l or "pingfang" in fam_l or "hiragino" in fam_l:
             score += 40
 
-        # 依需求字重評分
         if weight == "bold":
             if any(k in sty_l for k in ("semibold", "bold", "heavy")):
                 score += 40
@@ -907,27 +906,23 @@ def _resolve_cjk_font_spec(weight: str) -> Optional[Tuple[str, int]]:
     if weight in _FONT_CACHE:
         return _FONT_CACHE[weight]
 
-    # 動態搜尋 macOS MobileAsset 內的 PingFang.ttc（支援 macOS Sequoia / 新版系統）
     pingfang_assets = sorted(
         glob.glob("/System/Library/AssetsV2/com_apple_MobileAsset_Font*/*.asset/AssetData/PingFang.ttc")
     )
 
     if weight == "bold":
         candidates = [
-            # Ubuntu / Debian (fonts-noto-cjk)
             "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
             "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
             "/usr/share/fonts/opentype/noto/NotoSansTC-Bold.otf",
             "/usr/share/fonts/truetype/noto/NotoSansTC-Bold.ttf",
             "/usr/share/fonts/opentype/noto/NotoSansCJK-Medium.ttc",
-            # macOS PingFang TC / STHeiti
             "/System/Library/Fonts/PingFang.ttc",
             *pingfang_assets,
             "/System/Library/Fonts/STHeiti Medium.ttc",
             "/System/Library/Fonts/Hiragino Sans GB.ttc",
             "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
             "/Library/Fonts/Arial Unicode.ttf",
-            # Linux 備援字型
             "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
             "/usr/share/fonts/truetype/arphic/uming.ttc",
             "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
@@ -992,7 +987,7 @@ def _load_font(size: int, weight: str = "regular"):
 
 
 def _s(val: float) -> int:
-    """將 900x1200 邏輯座標換算為超取樣實體畫布像素座標"""
+    """將 1600x1060 邏輯座標換算為超取樣實體畫布像素座標"""
     return int(round(val * SUPERSAMPLE_SCALE))
 
 
@@ -1038,7 +1033,6 @@ def _wrap_text(
             if current.strip():
                 lines.append(current.rstrip())
                 current = "" if tok.isspace() else tok
-                # 若單一長英文 token 仍超過寬度，逐字拆分避免超框
                 if draw.textlength(current, font=font) > max_w:
                     piece = ""
                     for ch in current:
@@ -1050,7 +1044,6 @@ def _wrap_text(
                             piece = ch
                     current = piece
             else:
-                # 單一 token 本身大於整行寬度
                 piece = ""
                 for ch in tok:
                     if draw.textlength(piece + ch, font=font) <= max_w:
@@ -1067,7 +1060,6 @@ def _wrap_text(
     if len(lines) <= max_lines:
         return lines
 
-    # 超出 max_lines 時，於最後一行尾端精準收斂加上省略號
     clipped = lines[:max_lines]
     last = clipped[-1]
     while last and draw.textlength(last + "…", font=font) > max_w:
@@ -1097,7 +1089,7 @@ def _draw_rounded_card(
     radius: float,
     fill: str,
     outline: Optional[str] = None,
-    outline_width: float = 1.0,
+    outline_width: float = 1.2,
 ) -> None:
     """繪製平滑圓角卡片"""
     draw.rounded_rectangle(
@@ -1109,59 +1101,6 @@ def _draw_rounded_card(
     )
 
 
-def _draw_pill_badge(
-    draw: Any,
-    x: float,
-    y: float,
-    text: str,
-    font: Any,
-    fg_color: str,
-    bg_color: str,
-    border_color: Optional[str] = None,
-    pad_x: float = 12,
-    height: float = 28,
-    align_right: bool = False,
-    trend: Optional[str] = None,
-) -> float:
-    """
-    繪製圓角膠囊徽章（可選擇性附帶原生向量上/下漲跌箭頭，絕不使用 Emoji）。
-    回傳實際繪製寬度（邏輯像素）。
-    """
-    clean = _clean_text_for_card(text)
-    text_w_logical = draw.textlength(clean, font=font) / SUPERSAMPLE_SCALE
-    arrow_w = 13.0 if trend in ("up", "down") else 0.0
-    total_w = pad_x * 2 + arrow_w + text_w_logical
-    left_x = (x - total_w) if align_right else x
-
-    _draw_rounded_card(
-        draw,
-        left_x,
-        y,
-        total_w,
-        height,
-        radius=height / 2,
-        fill=bg_color,
-        outline=border_color,
-        outline_width=1.0,
-    )
-
-    content_x = left_x + pad_x
-    center_y = y + height / 2
-
-    if trend in ("up", "down"):
-        _draw_trend_triangle(draw, content_x + 4, center_y, size=7.5, direction=trend, color=fg_color)
-        content_x += arrow_w
-
-    draw.text(
-        (_s(content_x), _s(center_y)),
-        clean,
-        font=font,
-        fill=fg_color,
-        anchor="lm",
-    )
-    return total_w
-
-
 def _draw_trend_triangle(
     draw: Any,
     cx: float,
@@ -1170,7 +1109,7 @@ def _draw_trend_triangle(
     direction: str,
     color: str,
 ) -> None:
-    """使用原生多邊形繪製銳利實心漲跌三角形"""
+    """使用原生多邊形繪製銳利實心漲跌三角形（絕不依賴 Emoji）"""
     half_w = size * 0.56
     half_h = size * 0.48
     if direction == "up":
@@ -1188,6 +1127,67 @@ def _draw_trend_triangle(
     draw.polygon(pts, fill=color)
 
 
+def _draw_pill_badge(
+    draw: Any,
+    x: float,
+    y: float,
+    text: str,
+    font: Any,
+    fg_color: str,
+    bg_color: str,
+    border_color: Optional[str] = None,
+    pad_x: float = 14,
+    height: float = 34,
+    align_right: bool = False,
+    trend: Optional[str] = None,
+) -> float:
+    """
+    繪製圓角膠囊徽章（可附帶原生向量漲跌箭頭，絕不使用 Emoji）。
+    回傳實際繪製寬度（邏輯像素）。
+    """
+    clean = _clean_text_for_card(text)
+    text_w_logical = draw.textlength(clean, font=font) / SUPERSAMPLE_SCALE
+    arrow_size = max(8.5, height * 0.25)
+    arrow_w = (arrow_size + 7.0) if trend in ("up", "down") else 0.0
+    total_w = pad_x * 2 + arrow_w + text_w_logical
+    left_x = (x - total_w) if align_right else x
+
+    _draw_rounded_card(
+        draw,
+        left_x,
+        y,
+        total_w,
+        height,
+        radius=height / 2,
+        fill=bg_color,
+        outline=border_color,
+        outline_width=1.2,
+    )
+
+    content_x = left_x + pad_x
+    center_y = y + height / 2
+
+    if trend in ("up", "down"):
+        _draw_trend_triangle(
+            draw,
+            content_x + arrow_size * 0.5,
+            center_y,
+            size=arrow_size,
+            direction=trend,
+            color=fg_color,
+        )
+        content_x += arrow_w
+
+    draw.text(
+        (_s(content_x), _s(center_y)),
+        clean,
+        font=font,
+        fill=fg_color,
+        anchor="lm",
+    )
+    return total_w
+
+
 def _draw_section_header(
     draw: Any,
     x: float,
@@ -1198,16 +1198,21 @@ def _draw_section_header(
     theme: Dict[str, str],
     subtitle: str = "",
 ) -> None:
-    """繪製區塊標題列（左側彩色色條＋粗體標題＋右側補充說明）"""
-    # 左側 4px 垂直圓角裝飾條
-    _draw_rounded_card(draw, x, y + 3, 4.5, 19, radius=2, fill=bar_color)
-    f_title = _load_font(18, "bold")
-    draw.text((_s(x + 13), _s(y + 12)), _clean_text_for_card(title), font=f_title, fill=theme["text_primary"], anchor="lm")
+    """繪製大字體區塊標題列（左側彩色色條＋粗體標題＋右側補充說明）"""
+    _draw_rounded_card(draw, x, y + 3, 6, 23, radius=3, fill=bar_color)
+    f_title = _load_font(22, "bold")
+    draw.text(
+        (_s(x + 16), _s(y + 14)),
+        _clean_text_for_card(title),
+        font=f_title,
+        fill=theme["text_primary"],
+        anchor="lm",
+    )
 
     if subtitle:
-        f_sub = _load_font(13, "regular")
+        f_sub = _load_font(15, "regular")
         draw.text(
-            (_s(x + width), _s(y + 13)),
+            (_s(x + width), _s(y + 15)),
             _clean_text_for_card(subtitle),
             font=f_sub,
             fill=theme["text_muted"],
@@ -1225,12 +1230,16 @@ def _draw_ai_bullets_card(
     theme: Dict[str, str],
     is_panic: bool = False,
 ) -> None:
-    """繪製 AI 核心重點條列卡片（含圓形序號徽章與精準自動換行防溢框）"""
-    _draw_rounded_card(draw, x, y, w, h, radius=14, fill=theme["card"], outline=theme["border"], outline_width=1.2)
+    """
+    繪製大字體 AI 核心重點條列卡片（含圓形序號徽章與精準幾何防重疊保護）：
+    依據卡片實際單格高度動態調整字級與允許行數，並對每一行套用單格底部硬邊界，
+    確保任何情境下文字皆清晰易讀且絕不與下一條分隔線重疊。
+    """
+    _draw_rounded_card(draw, x, y, w, h, radius=16, fill=theme["card"], outline=theme["border"], outline_width=1.3)
 
     if not bullets:
-        f_empty = _load_font(16, "regular")
-        draw.text((_s(x + 24), _s(y + h / 2)), "暫無 AI 重點摘要", font=f_empty, fill=theme["text_muted"], anchor="lm")
+        f_empty = _load_font(18, "regular")
+        draw.text((_s(x + 28), _s(y + h / 2)), "暫無 AI 重點摘要", font=f_empty, fill=theme["text_muted"], anchor="lm")
         return
 
     badge_colors = (
@@ -1238,60 +1247,61 @@ def _draw_ai_bullets_card(
         if is_panic
         else [theme["info"], theme["accent"], "#818CF8"]
     )
-    f_num = _load_font(13, "bold")
-    f_head = _load_font(16, "bold")
-    f_body = _load_font(15, "regular")
 
     count = min(len(bullets), 3)
-    pad_top = 18
-    pad_bottom = 16
+    pad_top = 22
+    pad_bottom = 20
     usable_h = h - pad_top - pad_bottom
     slot_h = usable_h / max(count, 1)
 
-    # 依單條可用高度精準計算最大行數，確保文字底部與下一條分隔線至少保留 6px 以上淨空
-    body_offset = 27
-    line_step = 19
-    glyph_h = 15
-    div_offset = 6
-    if slot_h >= 102:
+    # 依單格可用高度自動選配最佳字級與行距，放大閱讀舒適度
+    if slot_h >= 135:
+        head_size, body_size, body_offset, line_step, glyph_h, div_offset, circle_r = 21, 18, 40, 26, 19, 10, 14
+    elif slot_h >= 110:
+        head_size, body_size, body_offset, line_step, glyph_h, div_offset, circle_r = 20, 17, 36, 24, 18, 9, 13
+    else:
+        head_size, body_size, body_offset, line_step, glyph_h, div_offset, circle_r = 18, 16, 32, 22, 17, 8, 12
+
+    # 數學保證：最末行底部與下一條分隔線 (slot_h - div_offset) 保持至少 10px 淨空
+    avail_for_body = slot_h - body_offset - div_offset - 10
+    if avail_for_body >= 2 * line_step + glyph_h:
         max_lines_per_item = 3
-    elif slot_h >= body_offset + line_step + glyph_h + div_offset + 6:  # >= 73（涵蓋所有 3 條版面）
+    elif avail_for_body >= line_step + glyph_h:
         max_lines_per_item = 2
     else:
         max_lines_per_item = 1
+
+    f_num = _load_font(max(13, circle_r + 2), "bold")
+    f_head = _load_font(head_size, "bold")
+    f_body = _load_font(body_size, "regular")
 
     for idx, (heading, body) in enumerate(bullets[:count]):
         row_y = y + pad_top + idx * slot_h
         b_color = badge_colors[idx % len(badge_colors)]
 
-        # 分隔線（第 2、3 條上方繪製細隔線）
         if idx > 0:
             div_y = row_y - div_offset
-            draw.line([_s(x + 20), _s(div_y), _s(x + w - 20), _s(div_y)], fill=theme["divider"], width=_s(1))
+            draw.line([_s(x + 24), _s(div_y), _s(x + w - 24), _s(div_y)], fill=theme["divider"], width=_s(1.2))
 
-        # 繪製序號圓形徽章
-        circle_r = 11
-        cx = x + 28
-        cy = row_y + 13
+        cx = x + 34
+        cy = row_y + circle_r + 3
         draw.ellipse(
             [_s(cx - circle_r), _s(cy - circle_r), _s(cx + circle_r), _s(cy + circle_r)],
             fill=b_color,
         )
         draw.text((_s(cx), _s(cy)), str(idx + 1), font=f_num, fill=theme["bg"], anchor="mm")
 
-        # 小標題
-        text_x = x + 50
-        text_w = w - 70
+        text_x = x + 60
+        text_w = w - 84
         safe_head = _fit_single_line(draw, heading, f_head, text_w)
-        draw.text((_s(text_x), _s(row_y + 12)), safe_head, font=f_head, fill=theme["text_primary"], anchor="lm")
+        draw.text((_s(text_x), _s(cy - 1)), safe_head, font=f_head, fill=theme["text_primary"], anchor="lm")
 
-        # 自動換行內文（逐行檢查單格底部邊界，嚴防任何情境下與下一條分隔線重疊）
         wrapped = _wrap_text(draw, body, f_body, max_width_logical=text_w, max_lines=max_lines_per_item)
         line_y = row_y + body_offset
         slot_bottom_limit = (
-            (y + pad_top + (idx + 1) * slot_h - div_offset - 6)
+            (y + pad_top + (idx + 1) * slot_h - div_offset - 8)
             if idx < count - 1
-            else (y + h - 10)
+            else (y + h - 12)
         )
         for line in wrapped:
             if line_y + glyph_h > slot_bottom_limit:
@@ -1300,21 +1310,100 @@ def _draw_ai_bullets_card(
             line_y += line_step
 
 
+def _draw_panic_shelter_panel(
+    draw: Any,
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    section_title: str,
+    banner_subtitle: str,
+    tips: List[Tuple[str, str]],
+    theme: Dict[str, str],
+) -> None:
+    """繪製國喪避難模式右欄大字心理防護與避難指南面板"""
+    _draw_section_header(draw, x, y, w, section_title, theme["alert"], theme)
+    card_y = y + 38
+    card_h = h - 38
+    _draw_rounded_card(draw, x, card_y, w, card_h, radius=16, fill=theme["tile"], outline=theme["alert_border"], outline_width=1.6)
+
+    # 頂部國喪保護狀態條
+    banner_x = x + 24
+    banner_y = card_y + 22
+    banner_w = w - 48
+    banner_h = 84
+    _draw_rounded_card(draw, banner_x, banner_y, banner_w, banner_h, radius=12, fill=theme["alert_bg"], outline=theme["alert_border"], outline_width=1.2)
+    _draw_pill_badge(
+        draw, banner_x + 16, banner_y + 14, "已啟動國喪保護機制", _load_font(14, "bold"),
+        theme["alert"], theme["bg"], theme["alert_border"], pad_x=12, height=26
+    )
+    draw.text(
+        (_s(banner_x + 16), _s(banner_y + 60)),
+        _fit_single_line(draw, banner_subtitle, _load_font(17, "medium"), banner_w - 32),
+        font=_load_font(17, "medium"),
+        fill=theme["text_primary"],
+        anchor="lm",
+    )
+
+    # 大字條列避難指南
+    list_top = banner_y + banner_h + 26
+    list_bottom = card_y + card_h - 68
+    slot_h = (list_bottom - list_top) / max(len(tips), 1)
+
+    f_num = _load_font(18, "bold")
+    f_t_head = _load_font(23, "bold")
+    f_t_body = _load_font(19, "regular")
+
+    for idx, (t_title, t_desc) in enumerate(tips):
+        ry = list_top + idx * slot_h
+        if idx > 0:
+            draw.line([_s(x + 28), _s(ry - 12), _s(x + w - 28), _s(ry - 12)], fill=theme["divider"], width=_s(1.2))
+
+        circle_r = 16
+        cx = x + 44
+        cy = ry + 18
+        draw.ellipse([_s(cx - circle_r), _s(cy - circle_r), _s(cx + circle_r), _s(cy + circle_r)], fill=theme["alert"])
+        draw.text((_s(cx), _s(cy)), str(idx + 1), font=f_num, fill=theme["bg"], anchor="mm")
+
+        tx = x + 74
+        tw_max = w - 102
+        draw.text((_s(tx), _s(cy - 1)), _fit_single_line(draw, t_title, f_t_head, tw_max), font=f_t_head, fill=theme["text_primary"], anchor="lm")
+
+        wrapped = _wrap_text(draw, t_desc, f_t_body, max_width_logical=tw_max, max_lines=3)
+        ly = ry + 44
+        bottom_cap = (list_top + (idx + 1) * slot_h - 18) if idx < len(tips) - 1 else (list_bottom - 6)
+        for ln in wrapped:
+            if ly + 20 > bottom_cap:
+                break
+            draw.text((_s(tx), _s(ly)), ln, font=f_t_body, fill=theme["text_secondary"], anchor="lt")
+            ly += 27
+
+    # 底部暖心結語
+    draw.line([_s(x + 24), _s(card_y + card_h - 54), _s(x + w - 24), _s(card_y + card_h - 54)], fill=theme["divider"], width=_s(1))
+    draw.text(
+        (_s(x + w / 2), _s(card_y + card_h - 27)),
+        "留得青山在，深呼吸控管風險，靜待市場量縮止穩",
+        font=_load_font(16, "medium"),
+        fill=theme["alert"],
+        anchor="mm",
+    )
+
+
 def _draw_footer(draw: Any, theme: Dict[str, str], is_panic: bool = False) -> None:
     """繪製底部免責聲明與系統標記"""
-    f_foot = _load_font(12, "regular")
-    draw.line([_s(36), _s(1148), _s(864), _s(1148)], fill=theme["divider"], width=_s(1))
+    f_foot = _load_font(15, "regular")
+    draw.line([_s(40), _s(1016), _s(1560), _s(1016)], fill=theme["divider"], width=_s(1.2))
     left_msg = (
         "真正的勇士，敢於直面慘淡的對帳單。本資訊僅供研究參考，不構成投資建議。"
         if is_panic
         else "本資訊僅供研究與學習參考，不構成任何形式之投資建議。"
     )
-    draw.text((_s(36), _s(1170)), left_msg, font=f_foot, fill=theme["text_muted"], anchor="lm")
-    draw.text((_s(864), _s(1170)), "AI Market Digest", font=f_foot, fill=theme["text_muted"], anchor="rm")
+    draw.text((_s(40), _s(1038)), left_msg, font=f_foot, fill=theme["text_muted"], anchor="lm")
+    draw.text((_s(1560), _s(1038)), "AI Market Digest  •  台股紅漲綠跌視覺看板", font=f_foot, fill=theme["text_muted"], anchor="rm")
 
 
 def _status_colors(val: float, theme: Dict[str, str]) -> Tuple[str, str, str, Optional[str]]:
-    """依數值正負回傳 (前景色, 徽章底色, 徽章框色, 箭頭方向)"""
+    """依數值正負回傳 (前景色, 徽章底色, 徽章框色, 箭頭方向) — 嚴格對應台灣股市紅漲綠跌"""
     if val > 0:
         return theme["up"], theme["up_bg"], theme["up_border"], "up"
     if val < 0:
@@ -1323,7 +1412,7 @@ def _status_colors(val: float, theme: Dict[str, str]) -> Tuple[str, str, str, Op
 
 
 def _finalize_canvas(img: Any) -> bytes:
-    """將 2x 超取樣畫布以高品質 LANCZOS 降採樣至 900x1200 並編碼為 PNG 位元組"""
+    """將 2x 超取樣畫布以高品質 LANCZOS 降採樣至 1600x1060 並編碼為 PNG 位元組"""
     from PIL import Image
 
     final_img = img.resize((CARD_WIDTH, CARD_HEIGHT), Image.Resampling.LANCZOS)
@@ -1333,7 +1422,7 @@ def _finalize_canvas(img: Any) -> bytes:
 
 
 def _render_morning_card_local(digest: Dict[str, Any]) -> bytes:
-    """本機 Pillow 渲染：開盤晨報 (Morning Brief) 900x1200 視覺圖卡（支援正常與國喪避難模式）"""
+    """本機 Pillow 渲染：開盤晨報 (Morning Brief) 1600x1060 橫式雙欄大字圖卡（支援正常與國喪避難模式）"""
     from PIL import Image, ImageDraw
 
     is_panic = digest["is_panic"]
@@ -1344,256 +1433,317 @@ def _render_morning_card_local(digest: Dict[str, Any]) -> bytes:
 
     # 1. 頂部主題狀態色帶
     top_bar_color = theme["alert"] if is_panic else (theme["up"] if digest["is_market_up"] else theme["down"])
-    draw.rectangle([0, 0, _s(CARD_WIDTH), _s(6)], fill=top_bar_color)
+    draw.rectangle([0, 0, _s(CARD_WIDTH), _s(8)], fill=top_bar_color)
 
-    margin_x = 36
-    content_w = CARD_WIDTH - margin_x * 2  # 828px
+    margin_x = 40
+    content_w = CARD_WIDTH - margin_x * 2  # 1520px
 
-    # 2. 頁首標題區
-    f_badge = _load_font(13, "bold")
-    f_date = _load_font(16, "medium")
-    f_title = _load_font(30, "bold")
-    f_sub = _load_font(14, "regular")
+    # 2. 全寬頁首標題列 (Y = 20..114)
+    f_badge = _load_font(15, "bold")
+    f_date = _load_font(22, "bold")
+    f_title = _load_font(36, "bold")
+    f_sub = _load_font(16, "regular")
 
     if is_panic:
         bw = _draw_pill_badge(
             draw, margin_x, 24, "PANIC SHELTER", f_badge,
-            theme["alert"], theme["alert_bg"], theme["alert_border"], pad_x=12, height=26
+            theme["alert"], theme["alert_bg"], theme["alert_border"], pad_x=14, height=30
         )
         _draw_pill_badge(
-            draw, margin_x + bw + 10, 24, "全體默哀避難模式", f_badge,
-            theme["text_primary"], theme["accent_bg"], theme["accent_border"], pad_x=12, height=26
+            draw, margin_x + bw + 12, 24, "全體默哀避難模式", f_badge,
+            theme["text_primary"], theme["accent_bg"], theme["accent_border"], pad_x=14, height=30
         )
-        draw.text((_s(margin_x + content_w), _s(37)), digest["date_display"], font=f_date, fill=theme["text_secondary"], anchor="rm")
-        draw.text((_s(margin_x), _s(76)), "隔夜美股緊急避難通報", font=f_title, fill=theme["text_primary"], anchor="lm")
-        draw.text((_s(margin_x), _s(106)), "偵測隔夜美股遭遇重大亂流，已自動封存個股與 ETF 詳細跌幅", font=f_sub, fill=theme["text_muted"], anchor="lm")
-        header_div_y = 124
+        draw.text((_s(margin_x), _s(82)), "隔夜美股緊急避難通報", font=f_title, fill=theme["text_primary"], anchor="lm")
+        draw.text((_s(margin_x + content_w), _s(39)), digest["date_display"], font=f_date, fill=theme["text_primary"], anchor="rm")
+        draw.text((_s(margin_x + content_w), _s(82)), "系統偵測隔夜美股重挫，已自動封存個股與 ETF 詳細跌幅", font=f_sub, fill=theme["text_muted"], anchor="rm")
     else:
         bw = _draw_pill_badge(
             draw, margin_x, 24, "MORNING BRIEF", f_badge,
-            theme["info"], theme["info_bg"], theme["info_border"], pad_x=12, height=26
+            theme["info"], theme["info_bg"], theme["info_border"], pad_x=14, height=30
         )
         mood_txt = "美股偏多" if digest["is_market_up"] else "美股承壓"
         m_fg = theme["up"] if digest["is_market_up"] else theme["down"]
         m_bg = theme["up_bg"] if digest["is_market_up"] else theme["down_bg"]
         m_bd = theme["up_border"] if digest["is_market_up"] else theme["down_border"]
         _draw_pill_badge(
-            draw, margin_x + bw + 10, 24, mood_txt, f_badge,
-            m_fg, m_bg, m_bd, pad_x=12, height=26
+            draw, margin_x + bw + 12, 24, mood_txt, f_badge,
+            m_fg, m_bg, m_bd, pad_x=14, height=30
         )
-        draw.text((_s(margin_x + content_w), _s(37)), digest["date_display"], font=f_date, fill=theme["text_secondary"], anchor="rm")
-        draw.text((_s(margin_x), _s(78)), "台股開盤晨報・隔夜美股總覽", font=f_title, fill=theme["text_primary"], anchor="lm")
-        header_div_y = 112
+        draw.text((_s(margin_x), _s(82)), "台股開盤晨報・隔夜美股總覽", font=f_title, fill=theme["text_primary"], anchor="lm")
+        draw.text((_s(margin_x + content_w), _s(39)), digest["date_display"], font=f_date, fill=theme["text_primary"], anchor="rm")
+        draw.text((_s(margin_x + content_w), _s(82)), "紅漲綠跌｜隔夜四大指數、延長時段與開盤前瞻", font=f_sub, fill=theme["text_muted"], anchor="rm")
 
-    draw.line([_s(margin_x), _s(header_div_y), _s(margin_x + content_w), _s(header_div_y)], fill=theme["divider"], width=_s(1))
+    draw.line([_s(margin_x), _s(114), _s(margin_x + content_w), _s(114)], fill=theme["divider"], width=_s(1.2))
 
-    # 3. 美股四大核心指數 (2x2 格) + TSM ADR 專卡
-    sec1_y = header_div_y + 16
-    sec1_title = "隔夜美股重災區指數" if is_panic else "隔夜美股核心指數"
-    _draw_section_header(draw, margin_x, sec1_y, content_w, sec1_title, theme["alert"] if is_panic else theme["info"], theme, subtitle="收盤點數與漲跌幅")
+    # ==================== 國喪避難模式（雙欄 1600x1060） ====================
+    if is_panic:
+        left_x = margin_x
+        left_w = 860
+        right_x = left_x + left_w + 24
+        right_w = content_w - left_w - 24  # 636px
+        gap = 14
 
-    grid_y = sec1_y + 34
-    gap = 12
-    card_w = (content_w - gap) / 2  # 408px
-    card_h = 84
+        # 左欄 1：隔夜美股重災區指數 (2x2) + TSM ADR
+        _draw_section_header(draw, left_x, 128, left_w, "隔夜美股重災區指數", theme["alert"], theme, subtitle="收盤點數與漲跌幅（紅漲綠跌）")
+        grid_y = 166
+        idx_w = (left_w - gap) / 2  # 423px
+        idx_h = 98
+        indices = digest["indices"]
 
-    f_idx_name = _load_font(18, "bold")
-    f_idx_sym = _load_font(13, "medium")
-    f_idx_price = _load_font(25, "bold")
-    f_idx_pct = _load_font(18, "bold")
+        f_in = _load_font(21, "bold")
+        f_is = _load_font(14, "medium")
+        f_ip = _load_font(29, "bold")
+        f_ipct = _load_font(22, "bold")
 
+        for i in range(4):
+            col, row = i % 2, i // 2
+            cx = left_x + col * (idx_w + gap)
+            cy = grid_y + row * (idx_h + gap)
+            _draw_rounded_card(draw, cx, cy, idx_w, idx_h, radius=13, fill=theme["card"], outline=theme["border"], outline_width=1.2)
+            if i < len(indices):
+                item = indices[i]
+                fg, bg, bd, trend = _status_colors(item["change_percent"], theme)
+                _draw_rounded_card(draw, cx + 12, cy + 16, 5, idx_h - 32, radius=2.5, fill=fg)
+                name_str = _fit_single_line(draw, item["name"], f_in, 200)
+                draw.text((_s(cx + 28), _s(cy + 29)), name_str, font=f_in, fill=theme["text_primary"], anchor="lm")
+                nw = draw.textlength(name_str, font=f_in) / SUPERSAMPLE_SCALE
+                if item["symbol"]:
+                    draw.text((_s(cx + 28 + nw + 8), _s(cy + 30)), item["symbol"], font=f_is, fill=theme["text_muted"], anchor="lm")
+                draw.text((_s(cx + 28), _s(cy + 68)), _fmt_price(item["price"]), font=f_ip, fill=theme["text_primary"], anchor="lm")
+                _draw_pill_badge(
+                    draw, cx + idx_w - 16, cy + (idx_h - 42) / 2,
+                    _fmt_pct(item["change_percent"]), f_ipct,
+                    fg, bg, bd, pad_x=14, height=42, align_right=True, trend=trend
+                )
+
+        # TSM ADR 條幅
+        tsm_y = grid_y + 2 * idx_h + gap + 12  # 388
+        tsm_h = 84
+        tsm = digest.get("tsm_adr")
+        _draw_rounded_card(draw, left_x, tsm_y, left_w, tsm_h, radius=13, fill=theme["tile"], outline=theme["border"], outline_width=1.3)
+        if tsm:
+            t_fg, t_bg, t_bd, t_trend = _status_colors(tsm["change_percent"], theme)
+            _draw_rounded_card(draw, left_x + 12, tsm_y + 14, 6, tsm_h - 28, radius=3, fill=t_fg)
+            _draw_pill_badge(draw, left_x + 30, tsm_y + 12, "開盤風向球", _load_font(13, "bold"), theme["alert"], theme["alert_bg"], theme["alert_border"], pad_x=10, height=24)
+            draw.text((_s(left_x + 30), _s(tsm_y + 56)), "台積電 ADR (TSM)", font=_load_font(23, "bold"), fill=theme["text_primary"], anchor="lm")
+            chg_sign = "+" if tsm["change"] > 0 else ""
+            pw = _draw_pill_badge(
+                draw, left_x + left_w - 18, tsm_y + (tsm_h - 44) / 2,
+                _fmt_pct(tsm["change_percent"]), _load_font(23, "bold"),
+                t_fg, t_bg, t_bd, pad_x=14, height=44, align_right=True, trend=t_trend
+            )
+            px = left_x + left_w - 18 - pw - 22
+            draw.text((_s(px), _s(tsm_y + 30)), _fmt_price(tsm["price"], True), font=_load_font(30, "bold"), fill=theme["text_primary"], anchor="rm")
+            draw.text((_s(px), _s(tsm_y + 60)), f"漲跌 {chg_sign}{tsm['change']:.2f} USD", font=_load_font(15, "medium"), fill=theme["text_secondary"], anchor="rm")
+        else:
+            draw.text((_s(left_x + 28), _s(tsm_y + tsm_h / 2)), "台積電 ADR (TSM) 暫無最新報價", font=_load_font(18, "medium"), fill=theme["text_muted"], anchor="lm")
+
+        # 左欄 2：資金與避險情緒 (3 欄精簡)
+        macro_sec_y = tsm_y + tsm_h + 18  # 490
+        _draw_section_header(draw, left_x, macro_sec_y, left_w, "資金流向與避險情緒", theme["accent"], theme, subtitle="紅漲綠跌｜指標走揚偏避險逆風")
+        macro_y = macro_sec_y + 36  # 526
+        macro_h = 92
+        m_col_w = (left_w - gap * 2) / 3
+        macro_list = digest["macro_sentiment"]
+        for i in range(3):
+            mx = left_x + i * (m_col_w + gap)
+            _draw_rounded_card(draw, mx, macro_y, m_col_w, macro_h, radius=12, fill=theme["card"], outline=theme["border"], outline_width=1.1)
+            if i < len(macro_list):
+                m = macro_list[i]
+                draw.text((_s(mx + 16), _s(macro_y + 24)), _fit_single_line(draw, m["name"], _load_font(16, "medium"), m_col_w - 32), font=_load_font(16, "medium"), fill=theme["text_secondary"], anchor="lm")
+                draw.text((_s(mx + 16), _s(macro_y + 62)), f"{m['price']:.2f}{m['suffix']}", font=_load_font(27, "bold"), fill=theme["text_primary"], anchor="lm")
+                m_fg, m_bg, m_bd, m_dir = _status_colors(m["change_percent"], theme)
+                _draw_pill_badge(draw, mx + m_col_w - 14, macro_y + 46, _fmt_pct(m["change_percent"]), _load_font(16, "bold"), m_fg, m_bg, m_bd, pad_x=10, height=30, align_right=True, trend=m_dir)
+
+        # 左欄 3：AI 隔夜重挫解讀
+        ai_sec_y = macro_y + macro_h + 18  # 636
+        _draw_section_header(draw, left_x, ai_sec_y, left_w, "AI 隔夜重挫成因解讀", theme["accent"], theme)
+        ai_card_y = ai_sec_y + 36  # 672
+        _draw_ai_bullets_card(draw, left_x, ai_card_y, left_w, 1002 - ai_card_y, digest["ai_bullets"], theme, is_panic=True)
+
+        # 右欄：大字避難指南
+        morning_tips = [
+            ("少看少痛", "美股遭遇強烈亂流，個股與 ETF 詳細跌幅已自動封存隱藏，避免反覆盯盤影響情緒。"),
+            ("嚴守紀律", "預期今日台股開盤波動劇烈，切勿急躁盲目搶反彈接飛刀或情緒化加碼槓桿。"),
+            ("穩住心態", "未實現損益只是暫時浮動數字，熱咖啡泡好深呼吸，優先檢視部位風險與現金水位。"),
+        ]
+        _draw_panic_shelter_panel(
+            draw, right_x, 128, right_w, 1002 - 128,
+            "投資人心靈防護與開盤避難指南",
+            "個股與 ETF 詳細跌幅已全面封存隱藏",
+            morning_tips,
+            theme,
+        )
+
+        _draw_footer(draw, theme, is_panic=True)
+        return _finalize_canvas(img)
+
+    # ==================== 一般正常模式（雙欄 1600x1060） ====================
+    left_x = margin_x
+    left_w = 824
+    right_x = left_x + left_w + 24  # 888
+    right_w = content_w - left_w - 24  # 672
+    gap = 16
+
+    # --- 左欄 1：美股四大核心指數 (2x2 大字格，Y = 128..524) ---
+    _draw_section_header(draw, left_x, 128, left_w, "隔夜美股核心指數", theme["info"], theme, subtitle="收盤點數與漲跌幅")
+    grid_y = 168
+    idx_w = (left_w - gap) / 2  # 404px
+    idx_h = 170
     indices = digest["indices"]
+
+    f_idx_name = _load_font(22, "bold")
+    f_idx_sym = _load_font(15, "medium")
+    f_idx_price = _load_font(40, "bold")
+    f_idx_chg = _load_font(18, "bold")
+    f_idx_pct = _load_font(23, "bold")
+
     for i in range(4):
-        col = i % 2
-        row = i // 2
-        cx = margin_x + col * (card_w + gap)
-        cy = grid_y + row * (card_h + gap)
-
-        _draw_rounded_card(draw, cx, cy, card_w, card_h, radius=12, fill=theme["card"], outline=theme["border"], outline_width=1.1)
-
+        col, row = i % 2, i // 2
+        cx = left_x + col * (idx_w + gap)
+        cy = grid_y + row * (idx_h + gap)
+        _draw_rounded_card(draw, cx, cy, idx_w, idx_h, radius=16, fill=theme["card"], outline=theme["border"], outline_width=1.2)
         if i < len(indices):
             item = indices[i]
             fg, bg, bd, trend = _status_colors(item["change_percent"], theme)
-            # 左側狀態細色條
-            _draw_rounded_card(draw, cx + 10, cy + 14, 4, card_h - 28, radius=2, fill=fg)
+            _draw_rounded_card(draw, cx + 14, cy + 20, 6, idx_h - 40, radius=3, fill=fg)
 
-            name_str = _fit_single_line(draw, item["name"], f_idx_name, 195)
-            draw.text((_s(cx + 24), _s(cy + 25)), name_str, font=f_idx_name, fill=theme["text_primary"], anchor="lm")
-            name_w = draw.textlength(name_str, font=f_idx_name) / SUPERSAMPLE_SCALE
-            if item["symbol"]:
-                draw.text((_s(cx + 24 + name_w + 8), _s(cy + 26)), item["symbol"], font=f_idx_sym, fill=theme["text_muted"], anchor="lm")
-
-            price_str = _fmt_price(item["price"])
-            draw.text((_s(cx + 24), _s(cy + 58)), price_str, font=f_idx_price, fill=theme["text_primary"], anchor="lm")
-
-            _draw_pill_badge(
-                draw, cx + card_w - 14, cy + (card_h - 36) / 2,
+            # 右上放置漲跌幅膠囊，避免與下方超大字號點數及漲跌點數互相碰觸
+            pill_w = _draw_pill_badge(
+                draw, cx + idx_w - 16, cy + 18,
                 _fmt_pct(item["change_percent"]), f_idx_pct,
-                fg, bg, bd, pad_x=12, height=36, align_right=True, trend=trend
+                fg, bg, bd, pad_x=13, height=42, align_right=True, trend=trend
             )
+
+            name_max_w = max(90.0, idx_w - 58 - pill_w)
+            name_str = _fit_single_line(draw, item["name"], f_idx_name, name_max_w)
+            draw.text((_s(cx + 32), _s(cy + 39)), name_str, font=f_idx_name, fill=theme["text_primary"], anchor="lm")
+            nw = draw.textlength(name_str, font=f_idx_name) / SUPERSAMPLE_SCALE
+            if item["symbol"] and (nw + 48 < name_max_w):
+                draw.text((_s(cx + 32 + nw + 8), _s(cy + 40)), item["symbol"], font=f_idx_sym, fill=theme["text_muted"], anchor="lm")
+
+            draw.text((_s(cx + 32), _s(cy + 98)), _fit_single_line(draw, _fmt_price(item["price"]), f_idx_price, idx_w - 52), font=f_idx_price, fill=theme["text_primary"], anchor="lm")
+
+            chg_val = item.get("change", 0.0)
+            chg_sign = "+" if chg_val > 0 else ""
+            draw.text((_s(cx + 32), _s(cy + 142)), _fit_single_line(draw, f"漲跌 {chg_sign}{chg_val:,.2f} 點", f_idx_chg, idx_w - 52), font=f_idx_chg, fill=fg, anchor="lm")
         else:
-            draw.text((_s(cx + 24), _s(cy + card_h / 2)), "暫無指數報價", font=f_idx_sym, fill=theme["text_muted"], anchor="lm")
+            draw.text((_s(cx + 32), _s(cy + idx_h / 2)), "暫無指數報價", font=f_idx_sym, fill=theme["text_muted"], anchor="lm")
 
-    # TSM ADR 橫幅專卡
-    tsm_y = grid_y + 2 * card_h + gap + 12
-    tsm_h = 80
+    # --- 左欄 2：台積電 ADR 開盤風向球大字橫幅 (Y = 548..714) ---
+    tsm_y = 548
+    tsm_h = 166
     tsm = digest.get("tsm_adr")
-    tsm_border = theme["border"] if is_panic else theme["accent_border"]
-    _draw_rounded_card(draw, margin_x, tsm_y, content_w, tsm_h, radius=12, fill=theme["tile"], outline=tsm_border, outline_width=1.3)
-
+    _draw_rounded_card(draw, left_x, tsm_y, left_w, tsm_h, radius=16, fill=theme["tile"], outline=theme["accent_border"], outline_width=1.6)
     if tsm:
         t_fg, t_bg, t_bd, t_trend = _status_colors(tsm["change_percent"], theme)
-        _draw_rounded_card(draw, margin_x + 10, tsm_y + 14, 5, tsm_h - 28, radius=2.5, fill=theme["accent"] if not is_panic else t_fg)
-
+        _draw_rounded_card(draw, left_x + 14, tsm_y + 22, 7, tsm_h - 44, radius=3.5, fill=theme["accent"])
         _draw_pill_badge(
-            draw, margin_x + 26, tsm_y + 14, "開盤風向球", _load_font(12, "bold"),
-            theme["accent"], theme["accent_bg"], theme["accent_border"], pad_x=10, height=22
+            draw, left_x + 36, tsm_y + 26, "台股開盤風向球", _load_font(15, "bold"),
+            theme["accent"], theme["accent_bg"], theme["accent_border"], pad_x=12, height=30
         )
-        draw.text((_s(margin_x + 26), _s(tsm_y + 54)), "台積電 ADR (TSM)", font=_load_font(20, "bold"), fill=theme["text_primary"], anchor="lm")
+        draw.text((_s(left_x + 36), _s(tsm_y + 92)), "台積電 ADR (TSM)", font=_load_font(30, "bold"), fill=theme["text_primary"], anchor="lm")
+        draw.text((_s(left_x + 36), _s(tsm_y + 132)), "美股收盤領航指標・連動台積電早盤跳空力道", font=_load_font(15, "regular"), fill=theme["text_muted"], anchor="lm")
 
-        # 價格與漲跌金額
-        f_tsm_price = _load_font(28, "bold")
-        f_tsm_chg = _load_font(15, "medium")
         chg_sign = "+" if tsm["change"] > 0 else ""
-        pct_pill_w = _draw_pill_badge(
-            draw, margin_x + content_w - 16, tsm_y + (tsm_h - 40) / 2,
-            _fmt_pct(tsm["change_percent"]), _load_font(21, "bold"),
-            t_fg, t_bg, t_bd, pad_x=14, height=40, align_right=True, trend=t_trend
+        pw = _draw_pill_badge(
+            draw, left_x + left_w - 22, tsm_y + (tsm_h - 56) / 2,
+            _fmt_pct(tsm["change_percent"]), _load_font(29, "bold"),
+            t_fg, t_bg, t_bd, pad_x=16, height=56, align_right=True, trend=t_trend
         )
-        price_right_x = margin_x + content_w - 16 - pct_pill_w - 20
-        draw.text((_s(price_right_x), _s(tsm_y + 30)), _fmt_price(tsm["price"], True), font=f_tsm_price, fill=theme["text_primary"], anchor="rm")
-        draw.text((_s(price_right_x), _s(tsm_y + 58)), f"漲跌 {chg_sign}{tsm['change']:.2f} USD", font=f_tsm_chg, fill=theme["text_secondary"], anchor="rm")
+        px = left_x + left_w - 22 - pw - 26
+        draw.text((_s(px), _s(tsm_y + 66)), _fmt_price(tsm["price"], True), font=_load_font(44, "bold"), fill=theme["text_primary"], anchor="rm")
+        draw.text((_s(px), _s(tsm_y + 118)), f"漲跌 {chg_sign}{tsm['change']:.2f} USD", font=_load_font(19, "bold"), fill=t_fg, anchor="rm")
     else:
-        draw.text((_s(margin_x + 26), _s(tsm_y + tsm_h / 2)), "台積電 ADR (TSM) 暫無最新報價", font=_load_font(18, "medium"), fill=theme["text_muted"], anchor="lm")
+        draw.text((_s(left_x + 36), _s(tsm_y + tsm_h / 2)), "台積電 ADR (TSM) 暫無最新報價", font=_load_font(22, "medium"), fill=theme["text_muted"], anchor="lm")
 
-    # 4. 資金與風險情緒區 (VIX / 10Y / DXY)
-    sec2_y = tsm_y + tsm_h + 18
-    _draw_section_header(draw, margin_x, sec2_y, content_w, "資金流向與避險情緒", theme["accent"], theme, subtitle="紅漲綠跌｜指標走揚偏避險逆風")
-    macro_y = sec2_y + 32
-    macro_h = 78
+    # --- 左欄 3：資金流向與避險情緒 (3 欄大型儀表卡，Y = 740..1002) ---
+    _draw_section_header(draw, left_x, 740, left_w, "資金流向與避險情緒", theme["accent"], theme, subtitle="紅漲綠跌｜指標走揚偏避險逆風")
+    macro_y = 780
+    macro_h = 222
+    m_w = (left_w - gap * 2) / 3  # 264px
     macro_list = digest["macro_sentiment"]
-    col3_w = (content_w - gap * 2) / 3  # 268px
 
-    f_m_name = _load_font(14, "medium")
-    f_m_val = _load_font(23, "bold")
-    f_m_pct = _load_font(15, "bold")
+    f_m_name = _load_font(18, "bold")
+    f_m_val = _load_font(40, "bold")
+    f_m_pct = _load_font(21, "bold")
+    f_m_hint = _load_font(15, "medium")
 
     for i in range(3):
-        mx = margin_x + i * (col3_w + gap)
-        _draw_rounded_card(draw, mx, macro_y, col3_w, macro_h, radius=12, fill=theme["card"], outline=theme["border"], outline_width=1.0)
+        mx = left_x + i * (m_w + gap)
+        _draw_rounded_card(draw, mx, macro_y, m_w, macro_h, radius=15, fill=theme["card"], outline=theme["border"], outline_width=1.2)
         if i < len(macro_list):
             m = macro_list[i]
-            draw.text((_s(mx + 16), _s(macro_y + 22)), _fit_single_line(draw, m["name"], f_m_name, col3_w - 32), font=f_m_name, fill=theme["text_secondary"], anchor="lm")
-            val_str = f"{m['price']:.2f}{m['suffix']}"
-            draw.text((_s(mx + 16), _s(macro_y + 53)), val_str, font=f_m_val, fill=theme["text_primary"], anchor="lm")
-            # 統一遵循台股「紅漲綠跌」方向色彩（指標走揚紅示警、回落綠緩和）
+            draw.text((_s(mx + 20), _s(macro_y + 30)), _fit_single_line(draw, m["name"], f_m_name, m_w - 40), font=f_m_name, fill=theme["text_secondary"], anchor="lm")
+            draw.text((_s(mx + 20), _s(macro_y + 84)), f"{m['price']:.2f}{m['suffix']}", font=f_m_val, fill=theme["text_primary"], anchor="lm")
+
             m_fg, m_bg, m_bd, m_dir = _status_colors(m["change_percent"], theme)
             _draw_pill_badge(
-                draw, mx + col3_w - 14, macro_y + 40,
+                draw, mx + 20, macro_y + 122,
                 _fmt_pct(m["change_percent"]), f_m_pct,
-                m_fg, m_bg, m_bd, pad_x=9, height=26, align_right=True, trend=m_dir
+                m_fg, m_bg, m_bd, pad_x=12, height=38, trend=m_dir
             )
+            draw.line([_s(mx + 20), _s(macro_y + 174), _s(mx + m_w - 20), _s(macro_y + 174)], fill=theme["divider"], width=_s(1))
+            draw.text((_s(mx + 20), _s(macro_y + 197)), _fit_single_line(draw, m["hint"], f_m_hint, m_w - 40), font=f_m_hint, fill=theme["text_muted"], anchor="lm")
         else:
-            draw.text((_s(mx + 16), _s(macro_y + macro_h / 2)), "暫無指標數據", font=f_m_name, fill=theme["text_muted"], anchor="lm")
+            draw.text((_s(mx + 20), _s(macro_y + macro_h / 2)), "暫無指標數據", font=f_m_name, fill=theme["text_muted"], anchor="lm")
 
-    # 5. 依模式決定下方兩區塊配置
-    if is_panic:
-        # 國喪模式：隱藏個股明細，呈現「AI 隔夜重挫解讀」與「心理防護避難指南」
-        sec_ai_y = macro_y + macro_h + 18
-        _draw_section_header(draw, margin_x, sec_ai_y, content_w, "AI 隔夜重挫成因解讀", theme["accent"], theme)
-        ai_card_y = sec_ai_y + 32
-        ai_card_h = 258
-        _draw_ai_bullets_card(draw, margin_x, ai_card_y, content_w, ai_card_h, digest["ai_bullets"], theme, is_panic=True)
+    # --- 右欄 1：美股 23/5 延長時段焦點 (2x3 = 6 檔，Y = 128..524) ---
+    _draw_section_header(draw, right_x, 128, right_w, digest["extended_title"], theme["up"], theme, subtitle=digest["extended_session"])
+    ext_y = 168
+    ext_items = digest["extended_items"]
+    ext_col_w = (right_w - gap) / 2  # 328px
+    ext_row_gap = 13
+    ext_tile_h = 110
 
-        sec_tip_y = ai_card_y + ai_card_h + 18
-        _draw_section_header(draw, margin_x, sec_tip_y, content_w, "投資人心靈防護與開盤避難指南", theme["alert"], theme)
-        tip_card_y = sec_tip_y + 32
-        tip_card_h = 1134 - tip_card_y
-        _draw_rounded_card(draw, margin_x, tip_card_y, content_w, tip_card_h, radius=14, fill=theme["tile"], outline=theme["alert_border"], outline_width=1.3)
+    f_esym = _load_font(22, "bold")
+    f_ename = _load_font(16, "regular")
+    f_eprice = _load_font(26, "bold")
+    f_epct = _load_font(19, "bold")
+    f_hot = _load_font(12, "bold")
 
-        tips = [
-            "1. 少看少痛：個股與 ETF 詳細跌幅已自動封存，避免反覆盯盤引發情緒化決策。",
-            "2. 嚴守紀律：預期今日台股開盤波動劇烈，切勿急躁搶反彈接飛刀或盲目加碼。",
-            "3. 穩住心態：未實現損益只是暫時數字，熱咖啡泡好，深呼吸從容面對市場波動。",
-        ]
-        f_tip = _load_font(15, "medium")
-        ty = tip_card_y + 22
-        step_y = max(36, (tip_card_h - 32) / len(tips))
-        for tip in tips:
-            lines = _wrap_text(draw, tip, f_tip, max_width_logical=content_w - 44, max_lines=2)
-            for ln in lines:
-                if ty + 16 <= tip_card_y + tip_card_h - 8:
-                    draw.text((_s(margin_x + 22), _s(ty)), ln, font=f_tip, fill=theme["text_primary"], anchor="lt")
-                ty += 21
-            ty += max(4, step_y - 21 * len(lines))
+    if ext_items:
+        shown = ext_items[:6]
+        for i, item in enumerate(shown):
+            col, row = i % 2, i // 2
+            ex = right_x + col * (ext_col_w + gap)
+            ey = ext_y + row * (ext_tile_h + ext_row_gap)
+            fg, bg, bd, trend = _status_colors(item["change_percent"], theme)
+            is_hot = bool(item.get("is_hot"))
+            _draw_rounded_card(draw, ex, ey, ext_col_w, ext_tile_h, radius=13, fill=theme["card"], outline=bd if is_hot else theme["border"], outline_width=1.4 if is_hot else 1.1)
+
+            draw.text((_s(ex + 18), _s(ey + 29)), item["symbol"], font=f_esym, fill=theme["text_primary"], anchor="lm")
+            sw = draw.textlength(item["symbol"], font=f_esym) / SUPERSAMPLE_SCALE
+            n_max = ext_col_w - 36 - sw - (56 if is_hot else 6)
+            if n_max > 28:
+                draw.text((_s(ex + 18 + sw + 10), _s(ey + 30)), _fit_single_line(draw, item["name"], f_ename, n_max), font=f_ename, fill=theme["text_secondary"], anchor="lm")
+            if is_hot:
+                _draw_pill_badge(draw, ex + ext_col_w - 14, ey + 17, "HOT", f_hot, theme["accent"], theme["accent_bg"], theme["accent_border"], pad_x=8, height=24, align_right=True)
+
+            draw.text((_s(ex + 18), _s(ey + 77)), _fmt_price(item["price"], True), font=f_eprice, fill=theme["text_primary"], anchor="lm")
+            _draw_pill_badge(
+                draw, ex + ext_col_w - 14, ey + 59,
+                _fmt_pct(item["change_percent"]), f_epct,
+                fg, bg, bd, pad_x=11, height=36, align_right=True, trend=trend
+            )
+        rows_used = (len(shown) + 1) // 2
+        ai_sec_y = ext_y + rows_used * ext_tile_h + max(0, rows_used - 1) * ext_row_gap + 24
     else:
-        # 正常模式：23/5 延長時段前 6 檔焦點 (3x2) + AI 開盤前瞻重點
-        sec3_y = macro_y + macro_h + 18
-        _draw_section_header(draw, margin_x, sec3_y, content_w, digest["extended_title"], theme["up"], theme, subtitle=digest["extended_session"])
-        ext_y = sec3_y + 32
-        tile_h = 78
-        ext_items = digest["extended_items"]
+        _draw_rounded_card(draw, right_x, ext_y, right_w, 92, radius=14, fill=theme["card"], outline=theme["border"])
+        draw.text((_s(right_x + 24), _s(ext_y + 46)), "目前尚無美股延長時段即時報價數據", font=_load_font(18, "regular"), fill=theme["text_muted"], anchor="lm")
+        ai_sec_y = ext_y + 92 + 24
 
-        f_sym = _load_font(17, "bold")
-        f_sname = _load_font(13, "regular")
-        f_eprice = _load_font(19, "bold")
-        f_epct = _load_font(16, "bold")
-        f_hot = _load_font(11, "bold")
+    # --- 右欄 2：AI 開盤前瞻重點 (3 條大字重點，Y = 548..1002) ---
+    _draw_section_header(draw, right_x, ai_sec_y, right_w, "AI 開盤前瞻重點", theme["info"], theme)
+    ai_card_y = ai_sec_y + 40
+    _draw_ai_bullets_card(draw, right_x, ai_card_y, right_w, 1002 - ai_card_y, digest["ai_bullets"], theme, is_panic=False)
 
-        if ext_items:
-            for i in range(min(len(ext_items), 6)):
-                col = i % 3
-                row = i // 3
-                ex = margin_x + col * (col3_w + gap)
-                ey = ext_y + row * (tile_h + gap)
-                item = ext_items[i]
-                fg, bg, bd, trend = _status_colors(item["change_percent"], theme)
-
-                _draw_rounded_card(draw, ex, ey, col3_w, tile_h, radius=11, fill=theme["card"], outline=bd if item.get("is_hot") else theme["border"], outline_width=1.2 if item.get("is_hot") else 1.0)
-                # 頂部橫列：代號 + 中文簡稱 + HOT 標籤
-                draw.text((_s(ex + 14), _s(ey + 22)), item["symbol"], font=f_sym, fill=theme["text_primary"], anchor="lm")
-                sym_w = draw.textlength(item["symbol"], font=f_sym) / SUPERSAMPLE_SCALE
-                name_max_w = col3_w - 28 - sym_w - (44 if item.get("is_hot") else 4)
-                if name_max_w > 24:
-                    draw.text(
-                        (_s(ex + 14 + sym_w + 7), _s(ey + 22)),
-                        _fit_single_line(draw, item["name"], f_sname, name_max_w),
-                        font=f_sname,
-                        fill=theme["text_secondary"],
-                        anchor="lm",
-                    )
-                if item.get("is_hot"):
-                    _draw_pill_badge(
-                        draw, ex + col3_w - 10, ey + 11, "HOT", f_hot,
-                        theme["accent"], theme["accent_bg"], theme["accent_border"], pad_x=6, height=20, align_right=True
-                    )
-
-                # 底部橫列：價格 + 漲跌幅
-                draw.text((_s(ex + 14), _s(ey + 54)), _fmt_price(item["price"], True), font=f_eprice, fill=theme["text_primary"], anchor="lm")
-                _draw_pill_badge(
-                    draw, ex + col3_w - 10, ey + 40,
-                    _fmt_pct(item["change_percent"]), f_epct,
-                    fg, bg, bd, pad_x=8, height=26, align_right=True, trend=trend
-                )
-            rows_used = 2 if len(ext_items) > 3 else 1
-            sec4_y = ext_y + rows_used * tile_h + (gap if rows_used == 2 else 0) + 18
-        else:
-            _draw_rounded_card(draw, margin_x, ext_y, content_w, 64, radius=12, fill=theme["card"], outline=theme["border"])
-            draw.text((_s(margin_x + 20), _s(ext_y + 32)), "目前尚無美股延長時段即時報價數據", font=f_sname, fill=theme["text_muted"], anchor="lm")
-            sec4_y = ext_y + 64 + 18
-
-        _draw_section_header(draw, margin_x, sec4_y, content_w, "AI 開盤前瞻重點", theme["info"], theme)
-        ai_card_y = sec4_y + 32
-        ai_card_h = 1134 - ai_card_y
-        _draw_ai_bullets_card(draw, margin_x, ai_card_y, content_w, ai_card_h, digest["ai_bullets"], theme, is_panic=False)
-
-    # 6. 頁尾
-    _draw_footer(draw, theme, is_panic=is_panic)
+    _draw_footer(draw, theme, is_panic=False)
     return _finalize_canvas(img)
 
 
 def _render_wrap_card_local(digest: Dict[str, Any]) -> bytes:
-    """本機 Pillow 渲染：盤後綜述 (Market Wrap) 900x1200 視覺圖卡（支援正常與國喪避難模式）"""
+    """本機 Pillow 渲染：盤後綜述 (Market Wrap) 1600x1060 橫式雙欄大字圖卡（支援正常與國喪避難模式）"""
     from PIL import Image, ImageDraw
 
     is_panic = digest["is_panic"]
@@ -1605,258 +1755,294 @@ def _render_wrap_card_local(digest: Dict[str, Any]) -> bytes:
     # 1. 頂部主題狀態色帶
     tw = digest["tw_index"]
     top_bar_color = theme["alert"] if is_panic else (theme["up"] if tw["is_up"] else theme["down"])
-    draw.rectangle([0, 0, _s(CARD_WIDTH), _s(6)], fill=top_bar_color)
+    draw.rectangle([0, 0, _s(CARD_WIDTH), _s(8)], fill=top_bar_color)
 
-    margin_x = 36
-    content_w = CARD_WIDTH - margin_x * 2  # 828px
-    gap = 12
+    margin_x = 40
+    content_w = CARD_WIDTH - margin_x * 2  # 1520px
 
-    # 2. 頁首標題區
-    f_badge = _load_font(13, "bold")
-    f_date = _load_font(16, "medium")
-    f_title = _load_font(30, "bold")
-    f_sub = _load_font(14, "regular")
+    # 2. 全寬頁首標題列 (Y = 20..114)
+    f_badge = _load_font(15, "bold")
+    f_date = _load_font(22, "bold")
+    f_title = _load_font(36, "bold")
+    f_sub = _load_font(16, "regular")
 
     if is_panic:
         bw = _draw_pill_badge(
             draw, margin_x, 24, "PANIC SHELTER", f_badge,
-            theme["alert"], theme["alert_bg"], theme["alert_border"], pad_x=12, height=26
+            theme["alert"], theme["alert_bg"], theme["alert_border"], pad_x=14, height=30
         )
         _draw_pill_badge(
-            draw, margin_x + bw + 10, 24, "台股休市默哀避難", f_badge,
-            theme["text_primary"], theme["accent_bg"], theme["accent_border"], pad_x=12, height=26
+            draw, margin_x + bw + 12, 24, "台股休市默哀避難", f_badge,
+            theme["text_primary"], theme["accent_bg"], theme["accent_border"], pad_x=14, height=30
         )
-        draw.text((_s(margin_x + content_w), _s(37)), digest["date_display"], font=f_date, fill=theme["text_secondary"], anchor="rm")
-        draw.text((_s(margin_x), _s(76)), "台股緊急災情避難通報", font=f_title, fill=theme["text_primary"], anchor="lm")
-        draw.text((_s(margin_x), _s(106)), "加權指數遭遇系統性重挫，個股與族群明細已全數封存隱藏", font=f_sub, fill=theme["text_muted"], anchor="lm")
-        header_div_y = 124
+        draw.text((_s(margin_x), _s(82)), "台股緊急災情避難通報", font=f_title, fill=theme["text_primary"], anchor="lm")
+        draw.text((_s(margin_x + content_w), _s(39)), digest["date_display"], font=f_date, fill=theme["text_primary"], anchor="rm")
+        draw.text((_s(margin_x + content_w), _s(82)), "加權指數遭遇系統性重挫，個股與族群明細已全數封存隱藏", font=f_sub, fill=theme["text_muted"], anchor="rm")
     else:
         bw = _draw_pill_badge(
             draw, margin_x, 24, "MARKET WRAP", f_badge,
-            theme["accent"], theme["accent_bg"], theme["accent_border"], pad_x=12, height=26
+            theme["accent"], theme["accent_bg"], theme["accent_border"], pad_x=14, height=30
         )
         mood_txt = "台股收漲" if tw["is_up"] else "台股收跌"
         m_fg = theme["up"] if tw["is_up"] else theme["down"]
         m_bg = theme["up_bg"] if tw["is_up"] else theme["down_bg"]
         m_bd = theme["up_border"] if tw["is_up"] else theme["down_border"]
         _draw_pill_badge(
-            draw, margin_x + bw + 10, 24, mood_txt, f_badge,
-            m_fg, m_bg, m_bd, pad_x=12, height=26
+            draw, margin_x + bw + 12, 24, mood_txt, f_badge,
+            m_fg, m_bg, m_bd, pad_x=14, height=30
         )
-        draw.text((_s(margin_x + content_w), _s(37)), digest["date_display"], font=f_date, fill=theme["text_secondary"], anchor="rm")
-        draw.text((_s(margin_x), _s(78)), "台股盤後綜述・籌碼與族群焦點", font=f_title, fill=theme["text_primary"], anchor="lm")
-        header_div_y = 112
+        draw.text((_s(margin_x), _s(82)), "台股盤後綜述・籌碼與族群焦點", font=f_title, fill=theme["text_primary"], anchor="lm")
+        draw.text((_s(margin_x + content_w), _s(39)), digest["date_display"], font=f_date, fill=theme["text_primary"], anchor="rm")
+        draw.text((_s(margin_x + content_w), _s(82)), "紅漲綠跌｜加權收盤、三大法人、強弱族群與美股前瞻", font=f_sub, fill=theme["text_muted"], anchor="rm")
 
-    draw.line([_s(margin_x), _s(header_div_y), _s(margin_x + content_w), _s(header_div_y)], fill=theme["divider"], width=_s(1))
+    draw.line([_s(margin_x), _s(114), _s(margin_x + content_w), _s(114)], fill=theme["divider"], width=_s(1.2))
 
-    # 3. 台灣加權指數大字卡 (Hero Card)
-    hero_y = header_div_y + 14
-    hero_h = 116 if not is_panic else 124
+    # ==================== 國喪避難模式（雙欄 1600x1060） ====================
+    if is_panic:
+        left_x = margin_x
+        left_w = 860
+        right_x = left_x + left_w + 24
+        right_w = content_w - left_w - 24  # 636px
+        gap = 14
+
+        # 左欄 1：台灣加權指數今日災情大字卡
+        hero_y = 128
+        hero_h = 152
+        tw_fg, tw_bg, tw_bd, tw_trend = _status_colors(tw["change_percent"], theme)
+        _draw_rounded_card(draw, left_x, hero_y, left_w, hero_h, radius=16, fill=theme["tile"], outline=tw_bd, outline_width=1.6)
+        _draw_rounded_card(draw, left_x + 14, hero_y + 20, 7, hero_h - 40, radius=3.5, fill=tw_fg)
+
+        draw.text((_s(left_x + 36), _s(hero_y + 38)), "台灣加權指數 (^TWII) 今日災情", font=_load_font(21, "bold"), fill=theme["text_secondary"], anchor="lm")
+        draw.text((_s(left_x + 36), _s(hero_y + 100)), _fmt_price(tw["price"]), font=_load_font(56, "bold"), fill=theme["text_primary"], anchor="lm")
+
+        _draw_pill_badge(
+            draw, left_x + left_w - 24, hero_y + 28,
+            _fmt_pct(tw["change_percent"]), _load_font(32, "bold"),
+            tw_fg, tw_bg, tw_bd, pad_x=18, height=54, align_right=True, trend=tw_trend
+        )
+        pt_sign = "+" if tw["change"] > 0 else ""
+        draw.text((_s(left_x + left_w - 26), _s(hero_y + 114)), f"漲跌點數  {pt_sign}{tw['change']:,.2f} 點", font=_load_font(23, "bold"), fill=tw_fg, anchor="rm")
+
+        # 左欄 2：三大法人買賣超動向 (4 欄精簡橫排)
+        inst_sec_y = hero_y + hero_h + 20  # 300
+        inst = digest.get("institutional")
+        inst_sub = f"資料日期 {inst['date']}｜單位：億元" if inst else "TWSE 官方籌碼數據"
+        _draw_section_header(draw, left_x, inst_sec_y, left_w, "三大法人買賣超動向", theme["accent"], theme, subtitle=inst_sub)
+        inst_y = inst_sec_y + 36  # 336
+        inst_h = 142
+
+        if inst:
+            col4_w = (left_w - gap * 3) / 4  # 204.5px
+            inst_cards = [
+                ("外資及陸資", inst["foreign"], "", False),
+                ("投信", inst["trust"], "", False),
+                ("自營商", inst["dealer"], f"自 {'+' if inst['dealer_self'] > 0 else ''}{inst['dealer_self']:.1f} / 避 {'+' if inst['dealer_hedge'] > 0 else ''}{inst['dealer_hedge']:.1f}", False),
+                ("法人合計", inst["total"], "籌碼總計", True),
+            ]
+            max_abs = max([abs(c[1]) for c in inst_cards] + [1.0])
+            for i, (lbl, val, sub, is_tot) in enumerate(inst_cards):
+                ix = left_x + i * (col4_w + gap)
+                fg, bg, bd, _ = _status_colors(val, theme)
+                _draw_rounded_card(draw, ix, inst_y, col4_w, inst_h, radius=13, fill=theme["tile"] if is_tot else theme["card"], outline=bd if is_tot else theme["border"], outline_width=1.5 if is_tot else 1.1)
+                draw.text((_s(ix + 14), _s(inst_y + 24)), lbl, font=_load_font(16, "bold"), fill=theme["text_primary"] if is_tot else theme["text_secondary"], anchor="lm")
+                tag = "買超" if val > 0 else ("賣超" if val < 0 else "持平")
+                _draw_pill_badge(draw, ix + col4_w - 10, inst_y + 13, tag, _load_font(12, "bold"), fg, bg, bd, pad_x=7, height=22, align_right=True)
+                draw.text((_s(ix + 14), _s(inst_y + 68)), _fit_single_line(draw, _fmt_yi(val), _load_font(23, "bold"), col4_w - 28), font=_load_font(23, "bold"), fill=fg, anchor="lm")
+                bw_max = col4_w - 28
+                _draw_rounded_card(draw, ix + 14, inst_y + 98, bw_max, 7, radius=3.5, fill=theme["divider"])
+                fw = max(8, bw_max * min(abs(val) / max_abs, 1.0)) if val != 0 else 8
+                _draw_rounded_card(draw, ix + 14, inst_y + 98, fw, 7, radius=3.5, fill=fg)
+                if sub:
+                    draw.text((_s(ix + 14), _s(inst_y + 122)), _fit_single_line(draw, sub, _load_font(13, "regular"), col4_w - 28), font=_load_font(13, "regular"), fill=theme["text_muted"], anchor="lm")
+        else:
+            _draw_rounded_card(draw, left_x, inst_y, left_w, 84, radius=13, fill=theme["card"], outline=theme["border"])
+            draw.text((_s(left_x + 24), _s(inst_y + 42)), "今日證交所三大法人買賣超數據尚未更新或擷取異常", font=_load_font(17, "regular"), fill=theme["text_muted"], anchor="lm")
+            inst_h = 84
+
+        # 左欄 3：AI 盤後重挫成因解讀
+        ai_sec_y = inst_y + inst_h + 20  # 498
+        _draw_section_header(draw, left_x, ai_sec_y, left_w, "AI 盤後重挫成因與籌碼解讀", theme["accent"], theme)
+        ai_card_y = ai_sec_y + 38  # 536
+        _draw_ai_bullets_card(draw, left_x, ai_card_y, left_w, 1002 - ai_card_y, digest["ai_bullets"], theme, is_panic=True)
+
+        # 右欄：大字緊急避難與心理防護指南
+        wrap_tips = [
+            ("物理避險", "建議立即關閉券商看盤軟體，48 小時內避免在恐慌情緒下非理性砍在阿呆谷。"),
+            ("少看少痛", "今日個股與產業族群詳細跌幅已全數封存，先顧好血壓與身心健康。"),
+            ("出門散步", "今日各大公園長椅風大、晚間氣溫偏低，出門透氣散心請務必注意保暖。"),
+            ("明日再戰", "便當還是要加蛋，太陽明日依舊升起，市場永遠都在，穩健控管部位風險。"),
+        ]
+        _draw_panic_shelter_panel(
+            draw, right_x, 128, right_w, 1002 - 128,
+            "投資人緊急避難與心理防護指南",
+            "台股個股與產業族群明細已全數封存隱藏",
+            wrap_tips,
+            theme,
+        )
+
+        _draw_footer(draw, theme, is_panic=True)
+        return _finalize_canvas(img)
+
+    # ==================== 一般正常模式（雙欄 1600x1060） ====================
+    left_x = margin_x
+    left_w = 824
+    right_x = left_x + left_w + 24  # 888
+    right_w = content_w - left_w - 24  # 672
+    gap = 16
+
+    # --- 左欄 1：台灣加權指數超大字卡 (Y = 128..288) ---
+    hero_y = 128
+    hero_h = 160
     tw_fg, tw_bg, tw_bd, tw_trend = _status_colors(tw["change_percent"], theme)
-    _draw_rounded_card(draw, margin_x, hero_y, content_w, hero_h, radius=14, fill=theme["tile"], outline=tw_bd, outline_width=1.4)
-    _draw_rounded_card(draw, margin_x + 12, hero_y + 16, 6, hero_h - 32, radius=3, fill=tw_fg)
+    _draw_rounded_card(draw, left_x, hero_y, left_w, hero_h, radius=16, fill=theme["tile"], outline=tw_bd, outline_width=1.7)
+    _draw_rounded_card(draw, left_x + 14, hero_y + 20, 8, hero_h - 40, radius=4, fill=tw_fg)
 
-    hero_label = "台灣加權指數 (^TWII) 今日災情" if is_panic else "台灣加權指數  TAIEX (^TWII)"
-    draw.text((_s(margin_x + 32), _s(hero_y + 28)), hero_label, font=_load_font(17, "bold"), fill=theme["text_secondary"], anchor="lm")
-    draw.text((_s(margin_x + 32), _s(hero_y + 76)), _fmt_price(tw["price"]), font=_load_font(42, "bold"), fill=theme["text_primary"], anchor="lm")
+    draw.text((_s(left_x + 38), _s(hero_y + 38)), "台灣加權指數  TAIEX (^TWII)", font=_load_font(22, "bold"), fill=theme["text_secondary"], anchor="lm")
+    draw.text((_s(left_x + 38), _s(hero_y + 104)), _fmt_price(tw["price"]), font=_load_font(58, "bold"), fill=theme["text_primary"], anchor="lm")
 
-    # 右側漲跌幅大膠囊 + 漲跌點數
     _draw_pill_badge(
-        draw, margin_x + content_w - 20, hero_y + 22,
-        _fmt_pct(tw["change_percent"]), _load_font(25, "bold"),
-        tw_fg, tw_bg, tw_bd, pad_x=16, height=44, align_right=True, trend=tw_trend
+        draw, left_x + left_w - 24, hero_y + 26,
+        _fmt_pct(tw["change_percent"]), _load_font(34, "bold"),
+        tw_fg, tw_bg, tw_bd, pad_x=18, height=58, align_right=True, trend=tw_trend
     )
     pt_sign = "+" if tw["change"] > 0 else ""
-    draw.text(
-        (_s(margin_x + content_w - 22), _s(hero_y + 88)),
-        f"漲跌點數  {pt_sign}{tw['change']:,.2f} 點",
-        font=_load_font(17, "bold"),
-        fill=tw_fg,
-        anchor="rm",
-    )
+    draw.text((_s(left_x + left_w - 26), _s(hero_y + 116)), f"漲跌點數  {pt_sign}{tw['change']:,.2f} 點", font=_load_font(24, "bold"), fill=tw_fg, anchor="rm")
 
-    # 4. 三大法人買賣超籌碼專區 (4 欄)
-    sec2_y = hero_y + hero_h + 18
+    # --- 左欄 2：三大法人買賣超動向 (2x2 大字卡，Y = 308..634) ---
     inst = digest.get("institutional")
     inst_sub = f"資料日期 {inst['date']}｜單位：億元" if inst else "TWSE 官方籌碼數據"
-    _draw_section_header(draw, margin_x, sec2_y, content_w, "三大法人買賣超動向", theme["accent"], theme, subtitle=inst_sub)
-
-    inst_y = sec2_y + 32
-    inst_h = 126
-    col4_w = (content_w - gap * 3) / 4  # 198px
+    _draw_section_header(draw, left_x, 308, left_w, "三大法人買賣超動向", theme["accent"], theme, subtitle=inst_sub)
+    inst_y = 346
+    inst_card_w = (left_w - gap) / 2  # 404px
+    inst_card_h = 136
 
     if inst:
         inst_cards = [
             ("外資及陸資", inst["foreign"], "", False),
             ("投信", inst["trust"], "", False),
-            (
-                "自營商",
-                inst["dealer"],
-                f"自 {'+' if inst['dealer_self'] > 0 else ''}{inst['dealer_self']:.1f} / 避 {'+' if inst['dealer_hedge'] > 0 else ''}{inst['dealer_hedge']:.1f}",
-                False,
-            ),
-            ("三大法人合計", inst["total"], "籌碼總計", True),
+            ("自營商", inst["dealer"], f"自行 {'+' if inst['dealer_self'] > 0 else ''}{inst['dealer_self']:.1f}  /  避險 {'+' if inst['dealer_hedge'] > 0 else ''}{inst['dealer_hedge']:.1f}", False),
+            ("三大法人合計", inst["total"], "籌碼流向總計", True),
         ]
-        f_in_title = _load_font(14, "bold")
-        f_in_val = _load_font(21, "bold")
-        f_in_sub = _load_font(12, "regular")
-        f_in_tag = _load_font(11, "bold")
-
         max_abs_inst = max([abs(c[1]) for c in inst_cards] + [1.0])
+        f_in_t = _load_font(20, "bold")
+        f_in_v = _load_font(34, "bold")
+        f_in_tag = _load_font(15, "bold")
+        f_in_sub = _load_font(14, "regular")
 
         for i, (label, val, sub_txt, is_total) in enumerate(inst_cards):
-            ix = margin_x + i * (col4_w + gap)
+            col, row = i % 2, i // 2
+            ix = left_x + col * (inst_card_w + gap)
+            iy = inst_y + row * (inst_card_h + gap)
             fg, bg, bd, _ = _status_colors(val, theme)
-            card_fill = theme["tile"] if is_total else theme["card"]
-            card_outline = bd if is_total else theme["border"]
-            _draw_rounded_card(draw, ix, inst_y, col4_w, inst_h, radius=12, fill=card_fill, outline=card_outline, outline_width=1.4 if is_total else 1.0)
+            _draw_rounded_card(draw, ix, iy, inst_card_w, inst_card_h, radius=14, fill=theme["tile"] if is_total else theme["card"], outline=bd if is_total else theme["border"], outline_width=1.6 if is_total else 1.1)
 
-            draw.text((_s(ix + 14), _s(inst_y + 22)), label, font=f_in_title, fill=theme["text_primary"] if is_total else theme["text_secondary"], anchor="lm")
+            draw.text((_s(ix + 20), _s(iy + 28)), label, font=f_in_t, fill=theme["text_primary"] if is_total else theme["text_secondary"], anchor="lm")
             tag_txt = "買超" if val > 0 else ("賣超" if val < 0 else "持平")
-            _draw_pill_badge(draw, ix + col4_w - 10, inst_y + 12, tag_txt, f_in_tag, fg, bg, bd, pad_x=7, height=20, align_right=True)
+            _draw_pill_badge(draw, ix + inst_card_w - 18, iy + 14, tag_txt, f_in_tag, fg, bg, bd, pad_x=11, height=28, align_right=True)
 
-            # 數值大字
-            val_str = _fmt_yi(val)
-            draw.text((_s(ix + 14), _s(inst_y + 62)), _fit_single_line(draw, val_str, f_in_val, col4_w - 28), font=f_in_val, fill=fg, anchor="lm")
+            draw.text((_s(ix + 20), _s(iy + 72)), _fit_single_line(draw, _fmt_yi(val), f_in_v, inst_card_w - 40), font=f_in_v, fill=fg, anchor="lm")
 
-            # 底部迷你籌碼比例長條圖
-            bar_x = ix + 14
-            bar_y = inst_y + 90
-            bar_max_w = col4_w - 28
-            _draw_rounded_card(draw, bar_x, bar_y, bar_max_w, 6, radius=3, fill=theme["divider"])
-            fill_w = max(8, bar_max_w * min(abs(val) / max_abs_inst, 1.0)) if val != 0 else 8
-            _draw_rounded_card(draw, bar_x, bar_y, fill_w, 6, radius=3, fill=fg)
+            bar_x = ix + 20
+            bar_y = iy + 102
+            bar_max_w = inst_card_w - 40
+            _draw_rounded_card(draw, bar_x, bar_y, bar_max_w, 7, radius=3.5, fill=theme["divider"])
+            fill_w = max(10, bar_max_w * min(abs(val) / max_abs_inst, 1.0)) if val != 0 else 10
+            _draw_rounded_card(draw, bar_x, bar_y, fill_w, 7, radius=3.5, fill=fg)
 
             if sub_txt:
-                draw.text((_s(ix + 14), _s(inst_y + 110)), _fit_single_line(draw, sub_txt, f_in_sub, col4_w - 28), font=f_in_sub, fill=theme["text_muted"], anchor="lm")
+                draw.text((_s(ix + 20), _s(iy + 122)), _fit_single_line(draw, sub_txt, f_in_sub, inst_card_w - 40), font=f_in_sub, fill=theme["text_muted"], anchor="lm")
+        sec3_y = inst_y + 2 * inst_card_h + gap + 22  # 656
     else:
-        _draw_rounded_card(draw, margin_x, inst_y, content_w, 72, radius=12, fill=theme["card"], outline=theme["border"])
-        draw.text((_s(margin_x + 22), _s(inst_y + 36)), "今日證交所三大法人買賣超數據尚未更新或擷取異常", font=_load_font(15, "regular"), fill=theme["text_muted"], anchor="lm")
-        inst_h = 72
+        _draw_rounded_card(draw, left_x, inst_y, left_w, 96, radius=14, fill=theme["card"], outline=theme["border"])
+        draw.text((_s(left_x + 24), _s(inst_y + 48)), "今日證交所三大法人買賣超數據尚未更新或擷取異常", font=_load_font(18, "regular"), fill=theme["text_muted"], anchor="lm")
+        sec3_y = inst_y + 96 + 24
 
-    # 5. 依模式決定下方配置
-    if is_panic:
-        # 國喪避難模式：隱藏族群與個股明細，呈現「AI 盤後重挫解讀」與「避難心理指南」
-        sec_ai_y = inst_y + inst_h + 20
-        _draw_section_header(draw, margin_x, sec_ai_y, content_w, "AI 盤後重挫成因與籌碼解讀", theme["accent"], theme)
-        ai_card_y = sec_ai_y + 32
-        ai_card_h = 286
-        _draw_ai_bullets_card(draw, margin_x, ai_card_y, content_w, ai_card_h, digest["ai_bullets"], theme, is_panic=True)
+    # --- 左欄 3：強弱勢產業族群 Top 3 並排對比 (Y = 656..1002) ---
+    _draw_section_header(draw, left_x, sec3_y, left_w, "強弱勢產業族群 Top 3", theme["info"], theme, subtitle="成分股平均漲跌幅（已精簡個股明細）")
+    sec_grid_y = sec3_y + 38
+    sec_box_h = 1002 - sec_grid_y  # 308px
+    half_w = (left_w - gap) / 2  # 404px
 
-        sec_tip_y = ai_card_y + ai_card_h + 20
-        _draw_section_header(draw, margin_x, sec_tip_y, content_w, "投資人緊急避難與心理防護指南", theme["alert"], theme)
-        tip_card_y = sec_tip_y + 32
-        tip_card_h = 1134 - tip_card_y
-        _draw_rounded_card(draw, margin_x, tip_card_y, content_w, tip_card_h, radius=14, fill=theme["tile"], outline=theme["alert_border"], outline_width=1.3)
+    strong = digest["strong_sectors"]
+    weak = digest["weak_sectors"]
+    max_sector_pct = max([abs(s["avg_pct"]) for s in (strong + weak)] + [1.0])
 
-        tips = [
-            "1. 物理避險：建議立即關閉券商看盤軟體，48 小時內避免非理性砍在阿呆谷。",
-            "2. 少看少痛：今日個股與產業族群明細已全數封存，先顧好血壓與身心健康。",
-            "3. 出門散步：今日公園長椅風大，晚間氣溫偏低，出門散心請務必注意保暖。",
-            "4. 明日再戰：便當還是要加蛋，太陽明日依舊升起，市場永遠都在。",
-        ]
-        f_tip = _load_font(15, "medium")
-        ty = tip_card_y + 20
-        slot = (tip_card_h - 30) / len(tips)
-        for tip in tips:
-            lines = _wrap_text(draw, tip, f_tip, max_width_logical=content_w - 44, max_lines=2)
-            for ln in lines:
-                if ty + 16 <= tip_card_y + tip_card_h - 8:
-                    draw.text((_s(margin_x + 22), _s(ty)), ln, font=f_tip, fill=theme["text_primary"], anchor="lt")
-                ty += 21
-            ty += max(4, slot - 21 * len(lines))
+    def _draw_sector_panel(px: float, title: str, items: List[Dict[str, Any]], h_fg: str, h_bg: str, h_bd: str) -> None:
+        _draw_rounded_card(draw, px, sec_grid_y, half_w, sec_box_h, radius=14, fill=theme["card"], outline=theme["border"], outline_width=1.2)
+        _draw_pill_badge(draw, px + 18, sec_grid_y + 16, title, _load_font(16, "bold"), h_fg, h_bg, h_bd, pad_x=12, height=32)
+
+        if not items:
+            draw.text((_s(px + 20), _s(sec_grid_y + sec_box_h / 2 + 12)), "暫無符合條件族群", font=_load_font(17, "regular"), fill=theme["text_muted"], anchor="lm")
+            return
+
+        f_sn = _load_font(20, "bold")
+        f_sp = _load_font(21, "bold")
+        row_start = sec_grid_y + 74
+        row_step = min(78, (sec_box_h - 86) / 3)
+
+        for idx, sec in enumerate(items[:3]):
+            ry = row_start + idx * row_step
+            s_fg, _, _, _ = _status_colors(sec["avg_pct"], theme)
+            draw.text((_s(px + 18), _s(ry + 6)), _fit_single_line(draw, sec["name"], f_sn, half_w - 134), font=f_sn, fill=theme["text_primary"], anchor="lm")
+            draw.text((_s(px + half_w - 18), _s(ry + 6)), _fmt_pct(sec["avg_pct"]), font=f_sp, fill=s_fg, anchor="rm")
+
+            bx = px + 18
+            by = ry + 30
+            bw = half_w - 36
+            _draw_rounded_card(draw, bx, by, bw, 10, radius=5, fill=theme["divider"])
+            fw = max(10, bw * min(abs(sec["avg_pct"]) / max_sector_pct, 1.0)) if sec["avg_pct"] != 0 else 10
+            _draw_rounded_card(draw, bx, by, fw, 10, radius=5, fill=s_fg)
+
+    _draw_sector_panel(left_x, "強勢領漲 Top 3", strong, theme["up"], theme["up_bg"], theme["up_border"])
+    _draw_sector_panel(left_x + half_w + gap, "弱勢承壓 Top 3", weak, theme["down"], theme["down_bg"], theme["down_border"])
+
+    # --- 右欄 1：美股盤前核心指標速覽 (2x2 大字格，Y = 128..422) ---
+    _draw_section_header(draw, right_x, 128, right_w, digest["us_title"], theme["accent"], theme, subtitle=digest["us_session"])
+    us_y = 166
+    us_items = digest["us_premarket"]
+    us_col_w = (right_w - gap) / 2  # 328px
+    us_tile_h = 120
+
+    if us_items:
+        shown_us = us_items[:4]
+        f_usym = _load_font(23, "bold")
+        f_uname = _load_font(16, "regular")
+        f_uprice = _load_font(28, "bold")
+        f_upct = _load_font(20, "bold")
+
+        for i, u in enumerate(shown_us):
+            col, row = i % 2, i // 2
+            ux = right_x + col * (us_col_w + gap)
+            uy = us_y + row * (us_tile_h + gap)
+            fg, bg, bd, trend = _status_colors(u["change_percent"], theme)
+            _draw_rounded_card(draw, ux, uy, us_col_w, us_tile_h, radius=14, fill=theme["card"], outline=theme["border"], outline_width=1.2)
+
+            draw.text((_s(ux + 18), _s(uy + 32)), u["symbol"], font=f_usym, fill=theme["text_primary"], anchor="lm")
+            sw = draw.textlength(u["symbol"], font=f_usym) / SUPERSAMPLE_SCALE
+            rem_w = us_col_w - 36 - sw - 10
+            if rem_w > 28:
+                draw.text((_s(ux + 18 + sw + 10), _s(uy + 33)), _fit_single_line(draw, u["name"], f_uname, rem_w), font=f_uname, fill=theme["text_secondary"], anchor="lm")
+
+            up_w = _draw_pill_badge(
+                draw, ux + us_col_w - 16, uy + 65,
+                _fmt_pct(u["change_percent"]), f_upct,
+                fg, bg, bd, pad_x=11, height=38, align_right=True, trend=trend
+            )
+            draw.text((_s(ux + 18), _s(uy + 84)), _fit_single_line(draw, _fmt_price(u["price"], u.get("is_usd", True)), f_uprice, max(80.0, us_col_w - 46 - up_w)), font=f_uprice, fill=theme["text_primary"], anchor="lm")
+
+        us_rows = (len(shown_us) + 1) // 2
+        ai_sec_y = us_y + us_rows * us_tile_h + max(0, us_rows - 1) * gap + 22
     else:
-        # 正常模式：強弱勢產業族群 Top 3 + 美股盤前速覽 + AI 盤後解讀
-        sec3_y = inst_y + inst_h + 18
-        _draw_section_header(draw, margin_x, sec3_y, content_w, "強弱勢產業族群 Top 3", theme["info"], theme, subtitle="成分股平均漲跌幅（已精簡個股明細）")
+        _draw_rounded_card(draw, right_x, us_y, right_w, 96, radius=14, fill=theme["card"], outline=theme["border"])
+        draw.text((_s(right_x + 24), _s(us_y + 48)), "目前尚無美股盤前報價數據", font=_load_font(18, "regular"), fill=theme["text_muted"], anchor="lm")
+        ai_sec_y = us_y + 96 + 24
 
-        sec_grid_y = sec3_y + 32
-        half_w = (content_w - gap) / 2  # 408px
-        sec_box_h = 186
+    # --- 右欄 2：AI 盤後解讀與晚間前瞻 (3 條大字重點，Y = 444..1002) ---
+    _draw_section_header(draw, right_x, ai_sec_y, right_w, "AI 盤後解讀與晚間前瞻", theme["info"], theme)
+    ai_card_y = ai_sec_y + 38
+    _draw_ai_bullets_card(draw, right_x, ai_card_y, right_w, 1002 - ai_card_y, digest["ai_bullets"], theme, is_panic=False)
 
-        strong = digest["strong_sectors"]
-        weak = digest["weak_sectors"]
-        all_pcts = [abs(s["avg_pct"]) for s in (strong + weak)] + [1.0]
-        max_sector_pct = max(all_pcts)
-
-        def _draw_sector_panel(px: float, title: str, items: List[Dict[str, Any]], header_fg: str, header_bg: str, header_bd: str) -> None:
-            _draw_rounded_card(draw, px, sec_grid_y, half_w, sec_box_h, radius=12, fill=theme["card"], outline=theme["border"], outline_width=1.1)
-            _draw_pill_badge(draw, px + 14, sec_grid_y + 12, title, _load_font(13, "bold"), header_fg, header_bg, header_bd, pad_x=10, height=24)
-
-            if not items:
-                draw.text((_s(px + 18), _s(sec_grid_y + 106)), "暫無族群統計數據", font=_load_font(14, "regular"), fill=theme["text_muted"], anchor="lm")
-                return
-
-            f_sec_name = _load_font(15, "medium")
-            f_sec_pct = _load_font(15, "bold")
-            row_start = sec_grid_y + 50
-            row_step = 44
-
-            for idx, sec in enumerate(items[:3]):
-                ry = row_start + idx * row_step
-                s_fg, _, _, _ = _status_colors(sec["avg_pct"], theme)
-
-                # 族群名稱與右側漲跌幅
-                draw.text((_s(px + 16), _s(ry + 8)), _fit_single_line(draw, sec["name"], f_sec_name, half_w - 115), font=f_sec_name, fill=theme["text_primary"], anchor="lm")
-                draw.text((_s(px + half_w - 16), _s(ry + 8)), _fmt_pct(sec["avg_pct"]), font=f_sec_pct, fill=s_fg, anchor="rm")
-
-                # 水平強度長條圖
-                bar_x = px + 16
-                bar_y = ry + 23
-                bar_total_w = half_w - 32
-                _draw_rounded_card(draw, bar_x, bar_y, bar_total_w, 7, radius=3.5, fill=theme["divider"])
-                bar_fill_w = max(8, bar_total_w * min(abs(sec["avg_pct"]) / max_sector_pct, 1.0)) if sec["avg_pct"] != 0 else 8
-                _draw_rounded_card(draw, bar_x, bar_y, bar_fill_w, 7, radius=3.5, fill=s_fg)
-
-        _draw_sector_panel(margin_x, "強勢領漲 Top 3", strong, theme["up"], theme["up_bg"], theme["up_border"])
-        _draw_sector_panel(margin_x + half_w + gap, "弱勢承壓 Top 3", weak, theme["down"], theme["down_bg"], theme["down_border"])
-
-        # 美股盤前速覽（TSM / NVDA / ANT 優先）
-        sec4_y = sec_grid_y + sec_box_h + 18
-        _draw_section_header(draw, margin_x, sec4_y, content_w, digest["us_title"], theme["accent"], theme, subtitle=digest["us_session"])
-        us_y = sec4_y + 32
-        us_h = 84
-        us_items = digest["us_premarket"]
-
-        if us_items:
-            n = min(len(us_items), 4)
-            u_w = (content_w - gap * (n - 1)) / n
-            f_u_sym = _load_font(16, "bold")
-            f_u_name = _load_font(12, "regular")
-            f_u_price = _load_font(18, "bold")
-            f_u_pct = _load_font(14, "bold")
-
-            for i, u in enumerate(us_items[:n]):
-                ux = margin_x + i * (u_w + gap)
-                fg, bg, bd, trend = _status_colors(u["change_percent"], theme)
-                _draw_rounded_card(draw, ux, us_y, u_w, us_h, radius=11, fill=theme["card"], outline=theme["border"], outline_width=1.0)
-
-                draw.text((_s(ux + 12), _s(us_y + 22)), u["symbol"], font=f_u_sym, fill=theme["text_primary"], anchor="lm")
-                sym_w = draw.textlength(u["symbol"], font=f_u_sym) / SUPERSAMPLE_SCALE
-                rem_w = u_w - 24 - sym_w - 6
-                if rem_w > 22:
-                    draw.text((_s(ux + 12 + sym_w + 6), _s(us_y + 22)), _fit_single_line(draw, u["name"], f_u_name, rem_w), font=f_u_name, fill=theme["text_secondary"], anchor="lm")
-
-                draw.text((_s(ux + 12), _s(us_y + 57)), _fmt_price(u["price"], u.get("is_usd", True)), font=f_u_price, fill=theme["text_primary"], anchor="lm")
-                _draw_pill_badge(
-                    draw, ux + u_w - 10, us_y + 44,
-                    _fmt_pct(u["change_percent"]), f_u_pct,
-                    fg, bg, bd, pad_x=7, height=25, align_right=True, trend=trend
-                )
-        else:
-            _draw_rounded_card(draw, margin_x, us_y, content_w, 64, radius=12, fill=theme["card"], outline=theme["border"])
-            draw.text((_s(margin_x + 20), _s(us_y + 32)), "目前尚無美股盤前報價數據", font=_load_font(14, "regular"), fill=theme["text_muted"], anchor="lm")
-            us_h = 64
-
-        # AI 盤後重點解讀
-        sec5_y = us_y + us_h + 18
-        _draw_section_header(draw, margin_x, sec5_y, content_w, "AI 盤後解讀與晚間前瞻", theme["info"], theme)
-        ai_card_y = sec5_y + 32
-        ai_card_h = 1134 - ai_card_y
-        _draw_ai_bullets_card(draw, margin_x, ai_card_y, content_w, ai_card_h, digest["ai_bullets"], theme, is_panic=False)
-
-    # 6. 頁尾
-    _draw_footer(draw, theme, is_panic=is_panic)
+    _draw_footer(draw, theme, is_panic=False)
     return _finalize_canvas(img)
 
 
@@ -1871,12 +2057,12 @@ def generate_morning_card(
     is_panic: bool = False,
 ) -> Optional[bytes]:
     """
-    生成「台股開盤晨報 (Morning Brief)」重點視覺圖卡。
+    生成「台股開盤晨報 (Morning Brief)」1600x1060 橫式寬版大字視覺圖卡。
     流程：
     1. 確認 daily_card_enabled 開關。
     2. 精煉市場數據與 AI 摘要（避免個股過長造成模糊）。
-    3. 優先呼叫 Nano Banana Interactions REST API。
-    4. 若 API 失敗或無額度且啟用 fallback_local_render，無縫切換本機 Pillow 渲染保底。
+    3. 優先呼叫 Nano Banana Interactions REST API（預設 3:2 橫式、台股紅漲綠跌）。
+    4. 若 API 失敗或無額度且啟用 fallback_local_render，無縫切換本機 Pillow 雙欄大字渲染保底。
     5. 全程異常保護，若皆失敗回傳 None 讓系統安全降級回文字 Embed。
     """
     if not getattr(config, "daily_card_enabled", True):
@@ -1887,14 +2073,12 @@ def generate_morning_card(
         digest = _distill_morning_data(market_data or {}, ai_summary or "", is_panic=is_panic)
         prompt = _build_morning_prompt(digest)
 
-        # 主路徑：Nano Banana REST API
         img_bytes = _call_nano_banana_api(prompt)
         if img_bytes:
             return img_bytes
 
-        # 保底路徑：本機 Pillow 高質感金融圖卡渲染
         if getattr(config, "daily_card_fallback_local_render", True):
-            logger.info("啟動本機 Pillow 金融圖卡渲染保底（開盤晨報）...")
+            logger.info("啟動本機 Pillow 寬版大字金融圖卡渲染保底（開盤晨報 1600x1060）...")
             local_bytes = _render_morning_card_local(digest)
             logger.info(f"✅ 本機 Pillow 開盤晨報圖卡渲染完成 (大小: {len(local_bytes) / 1024:.1f} KB)")
             return local_bytes
@@ -1912,12 +2096,12 @@ def generate_wrap_card(
     is_panic: bool = False,
 ) -> Optional[bytes]:
     """
-    生成「台股盤後綜述 (Market Wrap)」重點視覺圖卡。
+    生成「台股盤後綜述 (Market Wrap)」1600x1060 橫式寬版大字視覺圖卡。
     流程：
     1. 確認 daily_card_enabled 開關。
     2. 精煉台股加權指數、三大法人買賣超、強弱勢產業族群 Top 3、美股盤前與 AI 重點。
-    3. 優先呼叫 Nano Banana Interactions REST API。
-    4. 若 API 失敗或無額度且啟用 fallback_local_render，無縫切換本機 Pillow 渲染保底。
+    3. 優先呼叫 Nano Banana Interactions REST API（預設 3:2 橫式、台股紅漲綠跌）。
+    4. 若 API 失敗或無額度且啟用 fallback_local_render，無縫切換本機 Pillow 雙欄大字渲染保底。
     5. 全程異常保護，若皆失敗回傳 None 讓系統安全降級回文字 Embed。
     """
     if not getattr(config, "daily_card_enabled", True):
@@ -1928,14 +2112,12 @@ def generate_wrap_card(
         digest = _distill_wrap_data(market_data or {}, ai_summary or "", is_panic=is_panic)
         prompt = _build_wrap_prompt(digest)
 
-        # 主路徑：Nano Banana REST API
         img_bytes = _call_nano_banana_api(prompt)
         if img_bytes:
             return img_bytes
 
-        # 保底路徑：本機 Pillow 高質感金融圖卡渲染
         if getattr(config, "daily_card_fallback_local_render", True):
-            logger.info("啟動本機 Pillow 金融圖卡渲染保底（盤後綜述）...")
+            logger.info("啟動本機 Pillow 寬版大字金融圖卡渲染保底（盤後綜述 1600x1060）...")
             local_bytes = _render_wrap_card_local(digest)
             logger.info(f"✅ 本機 Pillow 盤後綜述圖卡渲染完成 (大小: {len(local_bytes) / 1024:.1f} KB)")
             return local_bytes

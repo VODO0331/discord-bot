@@ -181,8 +181,9 @@ def format_morning_embed(
 ) -> Dict[str, Any]:
     """
     建構開盤晨報 (Morning Brief) Discord Embed。
-    - 當 image_filename 有值且啟用 daily_card_compact_text 時，改採「極簡重點 Embed + 視覺圖卡附件」呈現，
-      不再展開數十個 ETF 與個股欄位，避免 Discord 訊息過長洗版。
+    - 當 image_filename 有值且啟用 daily_card_compact_text 時，改採「極簡重點 Embed ＋ 獨立大圖附檔」呈現，
+      刻意不寫入 embed["image"] (attachment://)，讓 Discord 以完整寬度於 Embed 正下方直接渲染大圖，
+      避免圖片被壓縮在 Embed 窄框（約 400x300px）內，同時不再展開數十個 ETF 與個股欄位。
     - 當 image_filename 為 None（圖卡關閉或生成失敗降級）時，維持完整文字排版作為安全備援。
     - 若偵測到美股主要指數重挫暴跌，自動切換為國喪避難模式。
     """
@@ -196,7 +197,7 @@ def format_morning_embed(
     indices = market_data.get("indices", [])
     total_change = sum(float(idx.get("change_percent", 0.0)) for idx in indices)
 
-    # ------------------ 極簡視覺圖卡模式 (已產出圖卡且啟用精簡文字) ------------------
+    # ------------------ 極簡視覺圖卡模式 (已產出圖卡且啟用精簡文字；不寫 embed.image 改走獨立大圖附檔) ------------------
     if use_compact:
         if is_panic:
             embed = {
@@ -207,12 +208,11 @@ def format_morning_embed(
                 "title": f"【全體默哀】隔夜美股遭遇重大亂流重挫 — {tw_date_str}",
                 "description": (
                     f"**⚠️ 系統偵測到隔夜美股主要指數重摔（{', '.join(panic_reasons)}）。**\n"
-                    "**已啟動視覺避難保護模式，隱藏個股與 ETF 跌幅明細；重點情勢請見下方圖卡。**\n\n"
+                    "**已啟動視覺避難保護模式，隱藏個股與 ETF 跌幅明細；重點情勢請見下方獨立大圖卡。**\n\n"
                     + ai_summary[:1800]
                 ),
                 "color": COLOR_MOURNING,
                 "fields": [],
-                "image": {"url": f"attachment://{image_filename}"},
                 "footer": {
                     "text": "真正的勇士，敢於直面慘淡的對帳單。 " + DISCLAIMER_FOOTER,
                 },
@@ -230,9 +230,8 @@ def format_morning_embed(
             "description": ai_summary[:2000],
             "color": embed_color,
             "fields": [],
-            "image": {"url": f"attachment://{image_filename}"},
             "footer": {
-                "text": f"重點行情與盤後焦點已濃縮於視覺圖卡｜{DISCLAIMER_FOOTER}",
+                "text": f"重點行情與盤後焦點已濃縮於下方視覺大圖卡｜{DISCLAIMER_FOOTER}",
             },
             "timestamp": now_utc_iso,
         }
@@ -315,8 +314,7 @@ def format_morning_embed(
             },
             "timestamp": now_utc_iso,
         }
-        if image_filename:
-            embed["image"] = {"url": f"attachment://{image_filename}"}
+        # 若夾帶圖卡則交由 Discord 以獨立附檔大圖顯示於 Embed 下方，不寫入 embed["image"] 窄框
         return {"embeds": [embed]}
 
     # ------------------ 一般正常模式 ------------------
@@ -433,9 +431,7 @@ def format_morning_embed(
         },
         "timestamp": now_utc_iso,
     }
-    if image_filename:
-        embed["image"] = {"url": f"attachment://{image_filename}"}
-
+    # 若夾帶圖卡則交由 Discord 以獨立附檔大圖顯示於 Embed 下方，不寫入 embed["image"] 窄框
     return {"embeds": [embed]}
 
 
@@ -446,8 +442,9 @@ def format_wrap_embed(
 ) -> Dict[str, Any]:
     """
     建構盤後綜述 (Market Wrap) Discord Embed。
-    - 當 image_filename 有值且啟用 daily_card_compact_text 時，改採「極簡重點 Embed + 視覺圖卡附件」呈現，
-      不再展開密密麻麻的台股 ETF 與個股族群清單。
+    - 當 image_filename 有值且啟用 daily_card_compact_text 時，改採「極簡重點 Embed ＋ 獨立大圖附檔」呈現，
+      刻意不寫入 embed["image"] (attachment://)，讓 Discord 以完整寬度於 Embed 正下方直接渲染大圖，
+      避免圖片被壓縮在 Embed 窄框內，同時不再展開密密麻麻的台股 ETF 與個股族群清單。
     - 當 image_filename 為 None（圖卡關閉或生成失敗降級）時，維持完整文字排版作為安全備援。
     - 若偵測到台股加權指數大跌（單日重挫 >= 900 點 或 跌幅 >= 3.5%），自動切換為國喪避難模式。
     """
@@ -460,7 +457,7 @@ def format_wrap_embed(
 
     tw_index = market_data.get("tw_index", {})
 
-    # ------------------ 極簡視覺圖卡模式 (已產出圖卡且啟用精簡文字) ------------------
+    # ------------------ 極簡視覺圖卡模式 (已產出圖卡且啟用精簡文字；不寫 embed.image 改走獨立大圖附檔) ------------------
     if use_compact:
         if is_panic:
             embed = {
@@ -471,12 +468,11 @@ def format_wrap_embed(
                 "title": f"【休市默哀】台股遭遇系統性崩跌 — {tw_date_str}",
                 "description": (
                     f"**🚨 市場通報：加權指數今日已被空頭全數接管（{panic_msg}）。**\n"
-                    "**已啟動視覺避難保護模式，封存個股與 ETF 跌幅明細；重點災情與法人籌碼請見下方圖卡。**\n\n"
+                    "**已啟動視覺避難保護模式，封存個股與 ETF 跌幅明細；重點災情與法人籌碼請見下方獨立大圖卡。**\n\n"
                     + ai_summary[:1800]
                 ),
                 "color": COLOR_MOURNING,
                 "fields": [],
-                "image": {"url": f"attachment://{image_filename}"},
                 "footer": {
                     "text": "真正的勇士，敢於直面慘淡的對帳單。 " + DISCLAIMER_FOOTER,
                 },
@@ -494,9 +490,8 @@ def format_wrap_embed(
             "description": ai_summary[:2000],
             "color": embed_color,
             "fields": [],
-            "image": {"url": f"attachment://{image_filename}"},
             "footer": {
-                "text": f"重點指數、法人籌碼與強弱族群已濃縮於視覺圖卡｜{DISCLAIMER_FOOTER}",
+                "text": f"重點指數、法人籌碼與強弱族群已濃縮於下方視覺大圖卡｜{DISCLAIMER_FOOTER}",
             },
             "timestamp": now_utc_iso,
         }
@@ -573,8 +568,7 @@ def format_wrap_embed(
             },
             "timestamp": now_utc_iso,
         }
-        if image_filename:
-            embed["image"] = {"url": f"attachment://{image_filename}"}
+        # 若夾帶圖卡則交由 Discord 以獨立附檔大圖顯示於 Embed 下方，不寫入 embed["image"] 窄框
         return {"embeds": [embed]}
 
     # ------------------ 一般正常模式 ------------------
@@ -679,9 +673,7 @@ def format_wrap_embed(
         },
         "timestamp": now_utc_iso,
     }
-    if image_filename:
-        embed["image"] = {"url": f"attachment://{image_filename}"}
-
+    # 若夾帶圖卡則交由 Discord 以獨立附檔大圖顯示於 Embed 下方，不寫入 embed["image"] 窄框
     return {"embeds": [embed]}
 
 

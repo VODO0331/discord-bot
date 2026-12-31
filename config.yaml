@@ -779,7 +779,7 @@ insider_monitor:
 daily_card:
   enabled: true
   model: "gemini-nano-banana-2.1"   # Nano Banana 視覺圖卡生成模型
-  aspect_ratio: "3:4"               # 預設圖卡長寬比 (適合 Discord 手機與桌面閱讀)
+  aspect_ratio: "3:2"               # 預設圖卡長寬比 (橫式寬版 3:2，適合 Discord 獨立大圖預覽與手機閱讀)
   image_size: "1K"                  # 影像解析度 (須大寫 K：1K / 2K)
   compact_text_mode: true           # 啟用圖卡時，Discord 文字訊息只留精簡重點，不再展開密密麻麻的個股與 ETF 欄位
   fallback_local_render: true       # Nano Banana API 遇額度/限流/連線異常時，自動改由本機 Pillow 繪製高質感金融圖卡保底
