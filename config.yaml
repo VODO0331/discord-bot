@@ -775,3 +775,12 @@ insider_monitor:
   min_buy_value_usd: 100000   # 公開市場買進金額門檻 (較稀缺，10 萬美元以上即通報)
   lookback_days: 7            # 每次掃描回溯天數 (搭配資料庫去重，不重複推播)
 
+# 每日視覺圖卡設定 (Nano Banana 圖卡模式)
+daily_card:
+  enabled: true
+  model: "gemini-nano-banana-2.1"   # Nano Banana 視覺圖卡生成模型
+  aspect_ratio: "3:4"               # 預設圖卡長寬比 (適合 Discord 手機與桌面閱讀)
+  image_size: "1K"                  # 影像解析度 (須大寫 K：1K / 2K)
+  compact_text_mode: true           # 啟用圖卡時，Discord 文字訊息只留精簡重點，不再展開密密麻麻的個股與 ETF 欄位
+  fallback_local_render: true       # Nano Banana API 遇額度/限流/連線異常時，自動改由本機 Pillow 繪製高質感金融圖卡保底
+

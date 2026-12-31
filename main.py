@@ -8,7 +8,8 @@ import argparse
 import json
 import logging
 import sys
-from typing import Any, Dict, List
+from pathlib import Path
+from typing import Any, Dict, List, Optional
 
 from src.config import config
 from src.data_sources.extractor import extract_article_content
@@ -30,6 +31,8 @@ from src.pipeline.formatter import (
     format_morning_embed,
     format_weekly_embed,
     format_wrap_embed,
+    is_morning_panic,
+    is_wrap_panic,
 )
 from src.pipeline.summarizer import (
     summarize_alert,
@@ -46,6 +49,15 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S",
 )
 logger = logging.getLogger("main")
+
+
+def _detect_image_ext(image_bytes: bytes) -> str:
+    """依圖片檔頭判斷正確副檔名，確保 Discord attachment 名稱與圖片格式一致"""
+    if image_bytes[:2] == b"\xff\xd8":
+        return "jpg"
+    if len(image_bytes) >= 12 and image_bytes[:4] == b"RIFF" and image_bytes[8:12] == b"WEBP":
+        return "webp"
+    return "png"
 
 
 def handle_alert_mode(dry_run: bool = False):
@@ -158,15 +170,49 @@ def handle_morning_mode(dry_run: bool = False, force: bool = False):
     # 3. AI 晨報重點提煉
     ai_summary = summarize_morning(market_data, top_articles)
 
-    # 4. 卡片排版
-    payload = format_morning_embed(market_data, ai_summary)
+    # 4. 判斷是否進入國喪避難模式，並依設定生成 Nano Banana 視覺圖卡
+    is_panic = is_morning_panic(market_data)
+    card_bytes: Optional[bytes] = None
+    image_filename: Optional[str] = None
+    if config.daily_card_enabled:
+        try:
+            from src.pipeline.card_generator import generate_morning_card
+
+            logger.info(f"正在生成開盤晨報視覺圖卡 (panic_mode={is_panic})...")
+            card_bytes = generate_morning_card(market_data, ai_summary, is_panic=is_panic)
+            if card_bytes:
+                ext = _detect_image_ext(card_bytes)
+                image_filename = f"morning_card.{ext}"
+                logger.info(f"✅ 開盤晨報視覺圖卡生成成功 (檔名: {image_filename}, 大小: {len(card_bytes) / 1024:.1f} KB)")
+            else:
+                logger.warning("⚠️ 開盤晨報視覺圖卡生成未回傳影像，將自動降級為完整文字模式")
+        except Exception as e:
+            logger.warning(f"⚠️ 開盤晨報視覺圖卡生成發生異常 ({e})，將自動降級為完整文字模式")
+            card_bytes = None
+            image_filename = None
+
+    # 5. 卡片排版（若成功產出圖卡且啟用極簡模式，僅保留精簡重點並嵌入附件圖卡）
+    payload = format_morning_embed(market_data, ai_summary, image_filename=image_filename)
 
     if dry_run:
+        if card_bytes:
+            ext = _detect_image_ext(card_bytes)
+            dry_run_img_path = Path(f"/tmp/dry_run_morning_card.{ext}")
+            dry_run_img_path.write_bytes(card_bytes)
+            logger.info(f"🖼️ [DRY-RUN] 開盤晨報視覺圖卡已輸出至: {dry_run_img_path} ({len(card_bytes) / 1024:.1f} KB)")
+            print(f"\n[DRY-RUN MORNING CARD SAVED] {dry_run_img_path} ({len(card_bytes)} bytes)")
+        elif config.daily_card_enabled:
+            print("\n[DRY-RUN MORNING CARD] 未產出圖卡，已自動降級為完整文字 Embed")
         print("\n" + "=" * 30 + " [DRY-RUN MORNING EMBED PAYLOAD] " + "=" * 30)
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         print("=" * 80 + "\n")
     else:
-        success = dispatch_webhook(payload, mode="morning")
+        success = dispatch_webhook(
+            payload,
+            mode="morning",
+            image_bytes=card_bytes,
+            image_filename=image_filename or "morning_card.png",
+        )
         if not success:
             logger.error("開盤晨報派發失敗！請檢查 Webhook 設定。")
             sys.exit(1)
@@ -218,15 +264,49 @@ def handle_wrap_mode(dry_run: bool = False, force: bool = False):
     # 3. AI 盤後與晚間前瞻提煉
     ai_summary = summarize_wrap(market_data, top_articles)
 
-    # 4. 卡片排版
-    payload = format_wrap_embed(market_data, ai_summary)
+    # 4. 判斷是否進入國喪避難模式，並依設定生成 Nano Banana 視覺圖卡
+    is_panic = is_wrap_panic(market_data)
+    card_bytes: Optional[bytes] = None
+    image_filename: Optional[str] = None
+    if config.daily_card_enabled:
+        try:
+            from src.pipeline.card_generator import generate_wrap_card
+
+            logger.info(f"正在生成盤後綜述視覺圖卡 (panic_mode={is_panic})...")
+            card_bytes = generate_wrap_card(market_data, ai_summary, is_panic=is_panic)
+            if card_bytes:
+                ext = _detect_image_ext(card_bytes)
+                image_filename = f"wrap_card.{ext}"
+                logger.info(f"✅ 盤後綜述視覺圖卡生成成功 (檔名: {image_filename}, 大小: {len(card_bytes) / 1024:.1f} KB)")
+            else:
+                logger.warning("⚠️ 盤後綜述視覺圖卡生成未回傳影像，將自動降級為完整文字模式")
+        except Exception as e:
+            logger.warning(f"⚠️ 盤後綜述視覺圖卡生成發生異常 ({e})，將自動降級為完整文字模式")
+            card_bytes = None
+            image_filename = None
+
+    # 5. 卡片排版（若成功產出圖卡且啟用極簡模式，僅保留精簡重點並嵌入附件圖卡）
+    payload = format_wrap_embed(market_data, ai_summary, image_filename=image_filename)
 
     if dry_run:
+        if card_bytes:
+            ext = _detect_image_ext(card_bytes)
+            dry_run_img_path = Path(f"/tmp/dry_run_wrap_card.{ext}")
+            dry_run_img_path.write_bytes(card_bytes)
+            logger.info(f"🖼️ [DRY-RUN] 盤後綜述視覺圖卡已輸出至: {dry_run_img_path} ({len(card_bytes) / 1024:.1f} KB)")
+            print(f"\n[DRY-RUN WRAP CARD SAVED] {dry_run_img_path} ({len(card_bytes)} bytes)")
+        elif config.daily_card_enabled:
+            print("\n[DRY-RUN WRAP CARD] 未產出圖卡，已自動降級為完整文字 Embed")
         print("\n" + "=" * 30 + " [DRY-RUN WRAP EMBED PAYLOAD] " + "=" * 30)
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         print("=" * 80 + "\n")
     else:
-        success = dispatch_webhook(payload, mode="wrap")
+        success = dispatch_webhook(
+            payload,
+            mode="wrap",
+            image_bytes=card_bytes,
+            image_filename=image_filename or "wrap_card.png",
+        )
         if not success:
             logger.error("盤後綜述派發失敗！請檢查 Webhook 設定。")
             sys.exit(1)

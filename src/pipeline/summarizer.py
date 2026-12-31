@@ -186,11 +186,22 @@ def summarize_alert(article_title: str, article_content: str) -> Dict[str, Any]:
     return extract_fallback_details(article_title, article_content)
 
 
-def summarize_morning(market_data: Dict[str, Any], top_articles: List[Dict[str, Any]]) -> str:
+def summarize_morning(
+    market_data: Dict[str, Any],
+    top_articles: List[Dict[str, Any]],
+    compact: Optional[bool] = None,
+) -> str:
     """
     開盤晨報模式 (Morning Brief)：
     結合美股隔夜四大指數行情、TSM ADR、科技股與精選焦點新聞，產出精闢的前瞻解讀。
+    當啟用視覺圖卡極簡模式 (compact=True) 時，同步收斂字數並提煉為 3 條俐落核心重點。
     """
+    if compact is None:
+        compact = bool(
+            getattr(config, "daily_card_enabled", False)
+            and getattr(config, "daily_card_compact_text", False)
+        )
+
     market_summary_lines = []
     for item in market_data.get("indices", []):
         sign = "+" if item.get("change_percent", 0) >= 0 else ""
@@ -217,6 +228,21 @@ def summarize_morning(market_data: Dict[str, Any], top_articles: List[Dict[str, 
     for idx, art in enumerate(top_articles[:3], 1):
         articles_text += f"{idx}. 【{art.get('source')}】{art.get('title')}\n"
 
+    if compact:
+        style_instruction = """請以正體中文撰寫極簡版 3 條核心重點（將搭配視覺圖卡推播，切勿冗長重複報價明細）：
+- 🌐 **隔夜美股與資金情緒**：1~2 句點出指數漲跌主因、VIX／美債情緒與延長時段關鍵異動。
+- 🇹🇼 **台股開盤前瞻**：1~2 句依台積電 ADR 與半導體走勢研判台股早盤氣氛與權值觀察點。
+- 🔍 **今日焦點事件**：1 句精準提點 1 則最具影響力的產業焦點。
+
+總字數嚴格控制在 140~210 字之間，精煉俐落、客觀專業。"""
+    else:
+        style_instruction = """請以正體中文撰寫，包含以下三個結構化段落（精簡俐落，採用 Markdown 條列格式）：
+1. 🌐 **隔夜美股動態與資金情緒**：總結美股指數漲跌主因，結合 VIX、美債殖利率與美元指數判讀資金流向，並點出盤後／延長時段若有明顯異動之權值股。
+2. 🇹🇼 **台股開盤前瞻與重要指標**：以台積電 ADR（含延長時段表現）與國際半導體走勢，客觀前瞻今日台股加權指數與電子權值股開盤可能氣氛。
+3. 🔍 **今日焦點關鍵事件**：挑選 1-2 則最關鍵焦點提點。
+
+字數控制在 250~380 字之間，語氣專業客觀。"""
+
     prompt = f"""
 你是一位資深台美股市策略分析師。請為投資人撰寫「台股開盤晨報 (Morning Brief)」重點前瞻。
 
@@ -233,16 +259,18 @@ def summarize_morning(market_data: Dict[str, Any], top_articles: List[Dict[str, 
 【精選產業焦點新聞】
 {articles_text}
 
-請以繁體中文撰寫，包含以下三個結構化段落（精簡俐落，採用 Markdown 條列格式）：
-1. 🌐 **隔夜美股動態與資金情緒**：總結美股指數漲跌主因，結合 VIX、美債殖利率與美元指數判讀資金流向，並點出盤後／延長時段若有明顯異動之權值股。
-2. 🇹🇼 **台股開盤前瞻與重要指標**：以台積電 ADR（含延長時段表現）與國際半導體走勢，客觀前瞻今日台股加權指數與電子權值股開盤可能氣氛。
-3. 🔍 **今日焦點關鍵事件**：挑選 1-2 則最關鍵焦點提點。
-
-字數控制在 250~380 字之間，語氣專業客觀。
+{style_instruction}
 """
     response = call_gemini(prompt)
     if response:
         return response.strip()
+
+    if compact:
+        return (
+            f"- 🌐 **隔夜美股與資金情緒**：美股四大指數震盪整理，資金持續評估總經數據與科技權值獲利動能。\n"
+            f"- 🇹🇼 **台股開盤前瞻**：{tsm_line}，預期台股早盤聚焦電子權值與先進製程表現，觀察外資流向。\n"
+            f"- 🔍 **今日焦點事件**：持續追蹤半導體封測、AI 伺服器訂單動能與美國利率預期變化。"
+        )
 
     return f"""
 🌐 **隔夜美股動態與半導體表現**
@@ -256,11 +284,22 @@ def summarize_morning(market_data: Dict[str, Any], top_articles: List[Dict[str, 
 """.strip()
 
 
-def summarize_wrap(market_data: Dict[str, Any], top_articles: List[Dict[str, Any]]) -> str:
+def summarize_wrap(
+    market_data: Dict[str, Any],
+    top_articles: List[Dict[str, Any]],
+    compact: Optional[bool] = None,
+) -> str:
     """
     盤後綜述模式 (Market Wrap)：
-    結合台股收盤點數、權值股表現與焦點新聞，產出盤後總結與晚間美股前瞻。
+    結合台股收盤點數、三大法人籌碼、族群強弱與焦點新聞，產出盤後總結與晚間美股前瞻。
+    當啟用視覺圖卡極簡模式 (compact=True) 時，同步收斂字數並提煉為 3 條俐落核心重點。
     """
+    if compact is None:
+        compact = bool(
+            getattr(config, "daily_card_enabled", False)
+            and getattr(config, "daily_card_compact_text", False)
+        )
+
     tw_index = market_data.get("tw_index", {})
     sign = "+" if tw_index.get("change_percent", 0) >= 0 else ""
     tw_index_line = f"加權指數收盤: {tw_index.get('price')} 點 ({sign}{tw_index.get('change_percent')}%)"
@@ -281,6 +320,21 @@ def summarize_wrap(market_data: Dict[str, Any], top_articles: List[Dict[str, Any
     else:
         inst_line = "（今日證交所三大法人數據尚未更新或擷取異常）"
 
+    # 整理今日強弱產業族群概況供 AI 精準解讀資金輪動
+    sector_avgs = []
+    for grp in market_data.get("sector_groups", []):
+        valid_q = [q for q in grp.get("quotes", []) if q.get("status") == "ok"]
+        if valid_q:
+            avg_p = sum(float(q.get("change_percent", 0.0)) for q in valid_q) / len(valid_q)
+            sector_avgs.append((avg_p, grp.get("sector_name", "")))
+    sector_avgs.sort(key=lambda x: x[0], reverse=True)
+    if sector_avgs:
+        top_str = "、".join([f"{n} ({'+' if p >= 0 else ''}{p:.2f}%)" for p, n in sector_avgs[:3]])
+        bot_str = "、".join([f"{n} ({'+' if p >= 0 else ''}{p:.2f}%)" for p, n in sector_avgs[-3:]])
+        sector_line = f"強勢族群前 3：{top_str}｜弱勢族群前 3：{bot_str}"
+    else:
+        sector_line = "（暫無產業族群強弱統計）"
+
     # 整理美股重點指標盤前／延長時段即時動向
     ext_lines = []
     for e in market_data.get("extended_hours", []):
@@ -292,6 +346,21 @@ def summarize_wrap(market_data: Dict[str, Any], top_articles: List[Dict[str, Any
     for idx, art in enumerate(top_articles[:3], 1):
         articles_text += f"{idx}. 【{art.get('source')}】{art.get('title')}\n"
 
+    if compact:
+        style_instruction = """請以正體中文撰寫極簡版 3 條核心重點（將搭配視覺圖卡推播，切勿冗長展開完整數據列表）：
+- 📊 **盤後結構與籌碼**：1~2 句點出大盤結構與外資／投信動向（明確判讀土洋對作、同步偏多或主力調節）。
+- 💡 **族群輪動與焦點**：1~2 句歸納強弱族群資金聚焦方向與關鍵供應鏈新聞。
+- 🇺🇸 **今晚美股前瞻**：1 句結合盤前指標股提醒今晚美股開盤關鍵觀察點。
+
+總字數嚴格控制在 140~210 字之間，精煉俐落、客觀專業。"""
+    else:
+        style_instruction = """請以正體中文撰寫，包含以下三個段落（精簡條列）：
+1. 📊 **台股盤後結構與三大法人籌碼研判**：結合加權指數漲跌與外資、投信、自營商實際買賣超金額，明確解讀今日是「土洋對作」、「法人同步偏多」還是「主力資金調節偏空」。
+2. 💡 **族群脈絡與焦點新聞**：結合今日新聞歸納資金聚焦重點與供應鏈焦點。
+3. 🇺🇸 **今晚美股開盤前瞻**：結合上述美股盤前／延長時段指標股表現，提醒今晚美股開盤重點關注方向。
+
+字數控制在 250~380 字之間，客觀專業。"""
+
     prompt = f"""
 你是一位專業盤後分析師。請為投資人撰寫「台股盤後綜述與美股開盤前瞻 (Market Wrap)」。
 
@@ -301,22 +370,27 @@ def summarize_wrap(market_data: Dict[str, Any], top_articles: List[Dict[str, Any
 【今日三大法人買賣超籌碼動向】
 {inst_line}
 
+【今日產業族群強弱概況】
+{sector_line}
+
 【美股重點指標盤前／延長時段即時動向】
 {ext_section}
 
 【今日焦點動態】
 {articles_text}
 
-請以繁體中文撰寫，包含以下三個段落（精簡條列）：
-1. 📊 **台股盤後結構與三大法人籌碼研判**：結合加權指數漲跌與外資、投信、自營商實際買賣超金額，明確解讀今日是「土洋對作」、「法人同步偏多」還是「主力資金調節偏空」。
-2. 💡 **族群脈絡與焦點新聞**：結合今日新聞歸納資金聚焦重點與供應鏈焦點。
-3. 🇺🇸 **今晚美股開盤前瞻**：結合上述美股盤前／延長時段指標股表現，提醒今晚美股開盤重點關注方向。
-
-字數控制在 250~380 字之間，客觀專業。
+{style_instruction}
 """
     response = call_gemini(prompt)
     if response:
         return response.strip()
+
+    if compact:
+        return (
+            f"- 📊 **盤後結構與籌碼**：{tw_index_line}，電子權值維穩盤勢，後續持續觀察外資與投信籌碼延續性。\n"
+            f"- 💡 **族群輪動與焦點**：資金聚焦高速運算、AI 零組件與先進封裝供應鏈，盤面呈現類股輪動。\n"
+            f"- 🇺🇸 **今晚美股前瞻**：留意美股科技權值盤前走勢、總經數據與美債殖利率波動。"
+        )
 
     return f"""
 📊 **台股盤後結構總結**

@@ -87,6 +87,15 @@ class AppConfig:
         self.insider_min_buy_value_usd: float = float(insider.get("min_buy_value_usd", 100000))
         self.insider_lookback_days: int = int(insider.get("lookback_days", 7))
 
+        # 每日視覺圖卡設定 (Nano Banana + 本機 Pillow 保底渲染)
+        daily_card = raw_yaml.get("daily_card", {})
+        self.daily_card_enabled: bool = bool(daily_card.get("enabled", True))
+        self.daily_card_model: str = str(daily_card.get("model", "gemini-nano-banana-2.1")).strip()
+        self.daily_card_aspect_ratio: str = str(daily_card.get("aspect_ratio", "3:4")).strip()
+        self.daily_card_image_size: str = str(daily_card.get("image_size", "1K")).strip().upper()
+        self.daily_card_compact_text: bool = bool(daily_card.get("compact_text_mode", True))
+        self.daily_card_fallback_local_render: bool = bool(daily_card.get("fallback_local_render", True))
+
         # 環境變數與機密
         self.discord_webhook_daily_url: str = os.getenv("DISCORD_WEBHOOK_DAILY_URL", "").strip()
         self.discord_webhook_alert_url: str = os.getenv("DISCORD_WEBHOOK_ALERT_URL", "").strip()

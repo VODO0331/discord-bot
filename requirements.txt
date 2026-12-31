@@ -13,3 +13,6 @@ trafilatura>=1.8.0
 # 資料庫與 AI 模型
 supabase>=2.3.0
 google-genai>=0.1.1
+
+# 視覺圖卡本機保底渲染
+Pillow>=10.0.0

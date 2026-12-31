@@ -4,12 +4,15 @@ Discord Embed 訊息排版模組 (src/pipeline/formatter.py)
 支援依產業族群 (Industry Sectors) 分類排版呈現各族群熱門股行情。
 """
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
-# 色碼常數定義
-COLOR_BULLISH = 0x2ECC71   # 偏多/上漲綠 (#2ECC71)
-COLOR_BEARISH = 0xE74C3C   # 偏空/下跌紅 (#E74C3C)
+# 台灣標準時間時區 (UTC+8)
+TW_TZ = timezone(timedelta(hours=8))
+
+# 色碼常數定義（採用台灣股市「紅漲綠跌」視覺慣例，與視覺圖卡配色對齊）
+COLOR_BULLISH = 0xFF5252   # 偏多/上漲紅 (#FF5252)
+COLOR_BEARISH = 0x2ECC71   # 偏空/下跌綠 (#2ECC71)
 COLOR_NEUTRAL = 0x3498DB   # 中性/總經藍 (#3498DB)
 COLOR_MOURNING = 0x34495E  # 國喪避難灰黑 (#34495E)
 
@@ -113,34 +116,138 @@ def compute_sector_metrics(quotes: List[Dict[str, Any]]) -> Tuple[float, str]:
     return avg_pct, label
 
 
-def format_morning_embed(market_data: Dict[str, Any], ai_summary: str) -> Dict[str, Any]:
+def _evaluate_morning_panic(market_data: Dict[str, Any]) -> Tuple[bool, List[str]]:
     """
-    建構開盤晨報 (Morning Brief) Discord Embed。
-    若偵測到美股主要指數重挫暴跌，自動切換為國喪避難模式：
-    - 隱藏美股個股與 ETF 詳細跌幅，避免二次心靈衝擊
-    - 保留核心指數、TSM ADR、AI 隔夜前瞻總結與產業概況強弱
-    - 附上莊嚴且幽默的心理避難提醒
+    評估開盤晨報是否觸發美股暴跌國喪避難模式。
+    回傳: (是否觸發避難模式, 觸發門檻之指數說明清單)
     """
     from src.config import config
+
+    if not config.panic_enabled:
+        return False, []
+
+    panic_reasons: List[str] = []
+    for idx in market_data.get("indices", []):
+        if idx.get("status") not in (None, "ok"):
+            continue
+        pct = float(idx.get("change_percent", 0.0))
+        if pct <= -config.panic_us_pct_drop:
+            sign = "+" if pct >= 0 else ""
+            name = idx.get("name") or idx.get("symbol", "指數")
+            panic_reasons.append(f"{name} ({sign}{pct}%)")
+
+    return (len(panic_reasons) > 0), panic_reasons
+
+
+def is_morning_panic(market_data: Dict[str, Any]) -> bool:
+    """判斷開盤晨報市場數據是否觸發國喪避難模式 (供 main.py 與圖卡模組共用)"""
+    is_panic, _ = _evaluate_morning_panic(market_data)
+    return is_panic
+
+
+def _evaluate_wrap_panic(market_data: Dict[str, Any]) -> Tuple[bool, str]:
+    """
+    評估盤後綜述是否觸發台股重挫國喪避難模式。
+    回傳: (是否觸發避難模式, 觸發門檻之文字說明)
+    """
+    from src.config import config
+
+    tw_index = market_data.get("tw_index", {})
+    if not config.panic_enabled or not tw_index:
+        return False, ""
+    if tw_index.get("status") not in (None, "ok"):
+        return False, ""
+
+    pct = float(tw_index.get("change_percent", 0.0))
+    change_point = float(tw_index.get("change", 0.0))
+
+    if change_point <= -config.panic_tw_point_drop:
+        return True, f"單日重挫 {abs(change_point):.1f} 點 (達 {config.panic_tw_point_drop:.0f} 點避難門檻)"
+    if pct <= -config.panic_tw_pct_drop:
+        return True, f"單日重摔 {pct:.2f}% (達 {config.panic_tw_pct_drop:.1f}% 避難門檻)"
+    return False, ""
+
+
+def is_wrap_panic(market_data: Dict[str, Any]) -> bool:
+    """判斷盤後綜述市場數據是否觸發國喪避難模式 (供 main.py 與圖卡模組共用)"""
+    is_panic, _ = _evaluate_wrap_panic(market_data)
+    return is_panic
+
+
+def format_morning_embed(
+    market_data: Dict[str, Any],
+    ai_summary: str,
+    image_filename: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    建構開盤晨報 (Morning Brief) Discord Embed。
+    - 當 image_filename 有值且啟用 daily_card_compact_text 時，改採「極簡重點 Embed + 視覺圖卡附件」呈現，
+      不再展開數十個 ETF 與個股欄位，避免 Discord 訊息過長洗版。
+    - 當 image_filename 為 None（圖卡關閉或生成失敗降級）時，維持完整文字排版作為安全備援。
+    - 若偵測到美股主要指數重挫暴跌，自動切換為國喪避難模式。
+    """
+    from src.config import config
+
+    tw_date_str = datetime.now(TW_TZ).strftime("%Y-%m-%d")
+    now_utc_iso = datetime.now(timezone.utc).isoformat()
+    is_panic, panic_reasons = _evaluate_morning_panic(market_data)
+    use_compact = bool(image_filename) and getattr(config, "daily_card_compact_text", True)
+
+    indices = market_data.get("indices", [])
+    total_change = sum(float(idx.get("change_percent", 0.0)) for idx in indices)
+
+    # ------------------ 極簡視覺圖卡模式 (已產出圖卡且啟用精簡文字) ------------------
+    if use_compact:
+        if is_panic:
+            embed = {
+                "author": {
+                    "name": "🌑 隔夜美股市場緊急避難通報 (Morning Brief)",
+                    "icon_url": "https://cdn-icons-png.flaticon.com/512/869/869869.png",
+                },
+                "title": f"【全體默哀】隔夜美股遭遇重大亂流重挫 — {tw_date_str}",
+                "description": (
+                    f"**⚠️ 系統偵測到隔夜美股主要指數重摔（{', '.join(panic_reasons)}）。**\n"
+                    "**已啟動視覺避難保護模式，隱藏個股與 ETF 跌幅明細；重點情勢請見下方圖卡。**\n\n"
+                    + ai_summary[:1800]
+                ),
+                "color": COLOR_MOURNING,
+                "fields": [],
+                "image": {"url": f"attachment://{image_filename}"},
+                "footer": {
+                    "text": "真正的勇士，敢於直面慘淡的對帳單。 " + DISCLAIMER_FOOTER,
+                },
+                "timestamp": now_utc_iso,
+            }
+            return {"embeds": [embed]}
+
+        embed_color = COLOR_BULLISH if total_change >= 0 else COLOR_BEARISH
+        embed = {
+            "author": {
+                "name": "🌅 台股開盤晨報 (Morning Brief)",
+                "icon_url": "https://cdn-icons-png.flaticon.com/512/869/869869.png",
+            },
+            "title": f"【開盤前瞻】美股收盤與產業焦點 — {tw_date_str}",
+            "description": ai_summary[:2000],
+            "color": embed_color,
+            "fields": [],
+            "image": {"url": f"attachment://{image_filename}"},
+            "footer": {
+                "text": f"重點行情與盤後焦點已濃縮於視覺圖卡｜{DISCLAIMER_FOOTER}",
+            },
+            "timestamp": now_utc_iso,
+        }
+        return {"embeds": [embed]}
+
+    # ------------------ 完整文字模式 (圖卡關閉 / 生成失敗優雅降級 / 未啟用極簡模式) ------------------
     fields = []
 
     # 1. 隔夜美股四大核心指數
     indices_lines = []
-    total_change = 0.0
-    is_panic = False
-    panic_reasons = []
-
-    for idx in market_data.get("indices", []):
+    for idx in indices:
         pct = idx.get("change_percent", 0.0)
         sign = "+" if pct >= 0 else ""
         icon = "🟢" if idx.get("is_up") else "🔴"
         indices_lines.append(f"{icon} **{idx['name']}**: {idx['price']} ({sign}{pct}%)")
-        total_change += pct
-
-        # 判定是否達到美股暴跌標準 (例如那指或費半跌幅 >= 3.0%)
-        if config.panic_enabled and pct <= -config.panic_us_pct_drop:
-            is_panic = True
-            panic_reasons.append(f"{idx['name']} ({sign}{pct}%)")
 
     # 美股資金與避險情緒指標 (VIX / 美債10Y / 美元指數)
     macro_lines = []
@@ -195,7 +302,7 @@ def format_morning_embed(market_data: Dict[str, Any], ai_summary: str) -> Dict[s
                 "name": "🌑 隔夜美股市場緊急避難通報 (Morning Brief)",
                 "icon_url": "https://cdn-icons-png.flaticon.com/512/869/869869.png",
             },
-            "title": f"【全體默哀】隔夜美股遭遇重大亂流重挫 — {datetime.now(timezone.utc).strftime('%Y-%m-%d')}",
+            "title": f"【全體默哀】隔夜美股遭遇重大亂流重挫 — {tw_date_str}",
             "description": (
                 f"**⚠️ 系統偵測到隔夜美股主要指數重摔（{', '.join(panic_reasons)}）。**\n"
                 "**為維護各位投資人身心靈健康與血壓穩定，今日個股及 ETF 詳細跌幅已啟動保護機制暫停展開。**\n\n"
@@ -206,8 +313,10 @@ def format_morning_embed(market_data: Dict[str, Any], ai_summary: str) -> Dict[s
             "footer": {
                 "text": "真正的勇士，敢於直面慘淡的對帳單。 " + DISCLAIMER_FOOTER,
             },
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": now_utc_iso,
         }
+        if image_filename:
+            embed["image"] = {"url": f"attachment://{image_filename}"}
         return {"embeds": [embed]}
 
     # ------------------ 一般正常模式 ------------------
@@ -315,49 +424,92 @@ def format_morning_embed(market_data: Dict[str, Any], ai_summary: str) -> Dict[s
             "name": "🌅 台股開盤晨報 (Morning Brief)",
             "icon_url": "https://cdn-icons-png.flaticon.com/512/869/869869.png",
         },
-        "title": f"【開盤前瞻】美股收盤與產業焦點 — {datetime.now(timezone.utc).strftime('%Y-%m-%d')}",
+        "title": f"【開盤前瞻】美股收盤與產業焦點 — {tw_date_str}",
         "description": ai_summary[:4000],
         "color": embed_color,
         "fields": fields,
         "footer": {
             "text": DISCLAIMER_FOOTER,
         },
-        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "timestamp": now_utc_iso,
     }
+    if image_filename:
+        embed["image"] = {"url": f"attachment://{image_filename}"}
 
     return {"embeds": [embed]}
 
 
-def format_wrap_embed(market_data: Dict[str, Any], ai_summary: str) -> Dict[str, Any]:
+def format_wrap_embed(
+    market_data: Dict[str, Any],
+    ai_summary: str,
+    image_filename: Optional[str] = None,
+) -> Dict[str, Any]:
     """
     建構盤後綜述 (Market Wrap) Discord Embed。
-    將台股個股依照「產業族群 (Sectors)」清晰分組呈現。
-    若偵測到台股加權指數大跌（單日重挫 >= 900 點 或 跌幅 >= 3.5%），
-    自動切換為國喪避難模式：
-    - 隱藏個股與 ETF 詳細跌幅清單，避免傷口撒鹽
-    - 保留大盤指數、AI 盤後分析總結與各產業族群平均強弱概況
-    - 附上莊嚴認真且帶有幽默的心理防護避難指南
+    - 當 image_filename 有值且啟用 daily_card_compact_text 時，改採「極簡重點 Embed + 視覺圖卡附件」呈現，
+      不再展開密密麻麻的台股 ETF 與個股族群清單。
+    - 當 image_filename 為 None（圖卡關閉或生成失敗降級）時，維持完整文字排版作為安全備援。
+    - 若偵測到台股加權指數大跌（單日重挫 >= 900 點 或 跌幅 >= 3.5%），自動切換為國喪避難模式。
     """
     from src.config import config
+
+    tw_date_str = datetime.now(TW_TZ).strftime("%Y-%m-%d")
+    now_utc_iso = datetime.now(timezone.utc).isoformat()
+    is_panic, panic_msg = _evaluate_wrap_panic(market_data)
+    use_compact = bool(image_filename) and getattr(config, "daily_card_compact_text", True)
+
+    tw_index = market_data.get("tw_index", {})
+
+    # ------------------ 極簡視覺圖卡模式 (已產出圖卡且啟用精簡文字) ------------------
+    if use_compact:
+        if is_panic:
+            embed = {
+                "author": {
+                    "name": "🕯️ 國家級市場緊急災情通報：今日全體默哀",
+                    "icon_url": "https://cdn-icons-png.flaticon.com/512/3222/3222800.png",
+                },
+                "title": f"【休市默哀】台股遭遇系統性崩跌 — {tw_date_str}",
+                "description": (
+                    f"**🚨 市場通報：加權指數今日已被空頭全數接管（{panic_msg}）。**\n"
+                    "**已啟動視覺避難保護模式，封存個股與 ETF 跌幅明細；重點災情與法人籌碼請見下方圖卡。**\n\n"
+                    + ai_summary[:1800]
+                ),
+                "color": COLOR_MOURNING,
+                "fields": [],
+                "image": {"url": f"attachment://{image_filename}"},
+                "footer": {
+                    "text": "真正的勇士，敢於直面慘淡的對帳單。 " + DISCLAIMER_FOOTER,
+                },
+                "timestamp": now_utc_iso,
+            }
+            return {"embeds": [embed]}
+
+        embed_color = COLOR_BULLISH if tw_index.get("is_up", True) else COLOR_BEARISH
+        embed = {
+            "author": {
+                "name": "🌆 台股盤後綜述 (Market Wrap)",
+                "icon_url": "https://cdn-icons-png.flaticon.com/512/3222/3222800.png",
+            },
+            "title": f"【盤後復盤】今日收盤總結與產業族群動態 — {tw_date_str}",
+            "description": ai_summary[:2000],
+            "color": embed_color,
+            "fields": [],
+            "image": {"url": f"attachment://{image_filename}"},
+            "footer": {
+                "text": f"重點指數、法人籌碼與強弱族群已濃縮於視覺圖卡｜{DISCLAIMER_FOOTER}",
+            },
+            "timestamp": now_utc_iso,
+        }
+        return {"embeds": [embed]}
+
+    # ------------------ 完整文字模式 (圖卡關閉 / 生成失敗優雅降級 / 未啟用極簡模式) ------------------
     fields = []
 
     # 1. 加權指數總結
-    tw_index = market_data.get("tw_index", {})
     pct = tw_index.get("change_percent", 0.0)
     change_point = tw_index.get("change", 0.0)
     sign = "+" if pct >= 0 else ""
     icon = "🟢" if tw_index.get("is_up") else "🔴"
-
-    # 判定是否達到台股國喪日標準 (例如大跌 900 點或跌幅達 3.5%)
-    is_panic = False
-    panic_msg = ""
-    if config.panic_enabled and tw_index.get("status") == "ok":
-        if change_point <= -config.panic_tw_point_drop:
-            is_panic = True
-            panic_msg = f"單日重挫 {abs(change_point):.1f} 點 (達 {config.panic_tw_point_drop:.0f} 點避難門檻)"
-        elif pct <= -config.panic_tw_pct_drop:
-            is_panic = True
-            panic_msg = f"單日重摔 {pct:.2f}% (達 {config.panic_tw_pct_drop:.1f}% 避難門檻)"
 
     # 整理台股三大法人買賣超欄位 (正常模式與避難模式皆保留)
     inst = market_data.get("institutional", {})
@@ -408,7 +560,7 @@ def format_wrap_embed(market_data: Dict[str, Any], ai_summary: str) -> Dict[str,
                 "name": "🕯️ 國家級市場緊急災情通報：今日全體默哀",
                 "icon_url": "https://cdn-icons-png.flaticon.com/512/3222/3222800.png",
             },
-            "title": f"【休市默哀】台股遭遇系統性崩跌 — {datetime.now(timezone.utc).strftime('%Y-%m-%d')}",
+            "title": f"【休市默哀】台股遭遇系統性崩跌 — {tw_date_str}",
             "description": (
                 f"**🚨 市場通報：加權指數今日已被空頭全數接管（{panic_msg}）。**\n"
                 "**為維護各位投資人身心靈健康與血壓穩定，今日個股及 ETF 詳細跌幅已全數封存隱藏。**\n\n"
@@ -419,8 +571,10 @@ def format_wrap_embed(market_data: Dict[str, Any], ai_summary: str) -> Dict[str,
             "footer": {
                 "text": "真正的勇士，敢於直面慘淡的對帳單。 " + DISCLAIMER_FOOTER,
             },
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": now_utc_iso,
         }
+        if image_filename:
+            embed["image"] = {"url": f"attachment://{image_filename}"}
         return {"embeds": [embed]}
 
     # ------------------ 一般正常模式 ------------------
@@ -476,7 +630,7 @@ def format_wrap_embed(market_data: Dict[str, Any], ai_summary: str) -> Dict[str,
                     "inline": True,
                 })
 
-    # 3. 依照產業族群分類呈现 (依平均強弱排序並標示 🟢/🔴 燈號)
+    # 3. 依照產業族群分類呈現 (依平均強弱排序並標示 🟢/🔴 燈號)
     sector_groups = market_data.get("sector_groups", [])
     ranked_groups = []
     for group in sector_groups:
@@ -516,15 +670,17 @@ def format_wrap_embed(market_data: Dict[str, Any], ai_summary: str) -> Dict[str,
             "name": "🌆 台股盤後綜述 (Market Wrap)",
             "icon_url": "https://cdn-icons-png.flaticon.com/512/3222/3222800.png",
         },
-        "title": f"【盤後復盤】今日收盤總結與產業族群動態 — {datetime.now(timezone.utc).strftime('%Y-%m-%d')}",
+        "title": f"【盤後復盤】今日收盤總結與產業族群動態 — {tw_date_str}",
         "description": ai_summary[:4000],
         "color": embed_color,
         "fields": fields,
         "footer": {
             "text": DISCLAIMER_FOOTER,
         },
-        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "timestamp": now_utc_iso,
     }
+    if image_filename:
+        embed["image"] = {"url": f"attachment://{image_filename}"}
 
     return {"embeds": [embed]}
 
