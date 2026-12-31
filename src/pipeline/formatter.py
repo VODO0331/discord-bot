@@ -91,29 +91,33 @@ def format_alert_embed(
 
 def compute_sector_metrics(quotes: List[Dict[str, Any]]) -> Tuple[float, str]:
     """
-    計算族群內所有個股的平均表現與多空強弱燈號。
-    回傳: (平均漲跌幅, 燈號字串)
-    - 🟢 (+X.XX%): 多數/平均上漲
-    - 🔴 (-X.XX%): 多數/平均下跌
-    - ⚪ (0.00%): 持平
+    計算族群對數市值加權漲跌幅、廣度一致性排序分與台灣紅漲綠跌燈號。
+    內部共用 src.data_sources.market.compute_sector_strength()。
+    回傳: (rank_score 排序分, 燈號與廣度字串)
+    - 🔴 (+X.XX% · up/total紅): 偏多／加權上漲
+    - 🟢 (-X.XX% · up/total紅): 偏空／加權下跌
+    - ⚪ (+0.00% · up/total紅): 持平
     """
-    valid_quotes = [q for q in quotes if q.get("status") == "ok"]
-    if not valid_quotes:
+    from src.data_sources.market import compute_sector_strength
+
+    strength = compute_sector_strength(quotes)
+    if strength["total_count"] == 0:
         return 0.0, ""
 
-    total_pct = sum(q.get("change_percent", 0.0) for q in valid_quotes)
-    avg_pct = total_pct / len(valid_quotes)
+    weighted_pct = strength["weighted_pct"]
+    rank_score = strength["rank_score"]
+    breadth_label = strength["breadth_label"]
 
-    if avg_pct > 0:
-        indicator = "🟢"
-    elif avg_pct < 0:
+    if weighted_pct > 0:
         indicator = "🔴"
+    elif weighted_pct < 0:
+        indicator = "🟢"
     else:
         indicator = "⚪"
 
-    sign = "+" if avg_pct >= 0 else ""
-    label = f"{indicator} ({sign}{avg_pct:.2f}%)"
-    return avg_pct, label
+    sign = "+" if weighted_pct >= 0 else ""
+    label = f"{indicator} ({sign}{weighted_pct:.2f}% · {breadth_label})"
+    return rank_score, label
 
 
 def _evaluate_morning_panic(market_data: Dict[str, Any]) -> Tuple[bool, List[str]]:
@@ -240,12 +244,12 @@ def format_morning_embed(
     # ------------------ 完整文字模式 (圖卡關閉 / 生成失敗優雅降級 / 未啟用極簡模式) ------------------
     fields = []
 
-    # 1. 隔夜美股四大核心指數
+    # 1. 隔夜美股四大核心指數（採用台灣紅漲綠跌燈號）
     indices_lines = []
     for idx in indices:
         pct = idx.get("change_percent", 0.0)
         sign = "+" if pct >= 0 else ""
-        icon = "🟢" if idx.get("is_up") else "🔴"
+        icon = "🔴" if idx.get("is_up") else "🟢"
         indices_lines.append(f"{icon} **{idx['name']}**: {idx['price']} ({sign}{pct}%)")
 
     # 美股資金與避險情緒指標 (VIX / 美債10Y / 美元指數)
@@ -346,7 +350,7 @@ def format_morning_embed(
         for item in ext_items:
             e_pct = item.get("change_percent", 0.0)
             e_sign = "+" if e_pct >= 0 else ""
-            e_icon = "🟢" if item.get("is_up") else "🔴"
+            e_icon = "🔴" if item.get("is_up") else "🟢"
             hot_tag = " 🔥" if abs(e_pct) >= 2.0 else ""
             ext_lines.append(
                 f"{e_icon} **{item['name']} ({item['symbol']})**: `${item['price']}` ({e_sign}{e_pct}%){hot_tag}"
@@ -382,14 +386,14 @@ def format_morning_embed(
                     "inline": True,
                 })
 
-    # 4. 美股依產業族群呈現焦點行情 (依平均強弱排序並標示 🟢/🔴 燈號)
+    # 4. 美股依產業族群呈現焦點行情 (依對數市值加權與廣度排序並標示台灣紅漲綠跌燈號)
     sector_groups = market_data.get("sector_groups", [])
     ranked_groups = []
     for group in sector_groups:
-        avg_pct, strength_label = compute_sector_metrics(group.get("quotes", []))
-        ranked_groups.append((avg_pct, strength_label, group))
+        rank_score, strength_label = compute_sector_metrics(group.get("quotes", []))
+        ranked_groups.append((rank_score, strength_label, group))
 
-    # 依平均漲跌幅由強至弱排序
+    # 依廣度一致性加權排序分由強至弱排序
     ranked_groups.sort(key=lambda x: x[0], reverse=True)
 
     if ranked_groups:
@@ -500,18 +504,18 @@ def format_wrap_embed(
     # ------------------ 完整文字模式 (圖卡關閉 / 生成失敗優雅降級 / 未啟用極簡模式) ------------------
     fields = []
 
-    # 1. 加權指數總結
+    # 1. 加權指數總結（採用台灣紅漲綠跌燈號）
     pct = tw_index.get("change_percent", 0.0)
     change_point = tw_index.get("change", 0.0)
     sign = "+" if pct >= 0 else ""
-    icon = "🟢" if tw_index.get("is_up") else "🔴"
+    icon = "🔴" if tw_index.get("is_up") else "🟢"
 
-    # 整理台股三大法人買賣超欄位 (正常模式與避難模式皆保留)
+    # 整理台股三大法人買賣超欄位 (正常模式與避難模式皆保留，紅買超／綠賣超)
     inst = market_data.get("institutional", {})
     inst_field = None
     if inst and inst.get("status") == "ok":
         def _fmt_inst(val: float) -> str:
-            ic = "🟢" if val >= 0 else "🔴"
+            ic = "🔴" if val >= 0 else "🟢"
             sg = "+" if val >= 0 else ""
             return f"{ic} **{sg}{val:.2f} 億**"
 
@@ -588,7 +592,7 @@ def format_wrap_embed(
         for item in ext_items:
             e_pct = item.get("change_percent", 0.0)
             e_sign = "+" if e_pct >= 0 else ""
-            e_icon = "🟢" if item.get("is_up") else "🔴"
+            e_icon = "🔴" if item.get("is_up") else "🟢"
             hot_tag = " 🔥" if abs(e_pct) >= 2.0 else ""
             ext_lines.append(
                 f"{e_icon} **{item['name']} ({item['symbol']})**: `${item['price']}` ({e_sign}{e_pct}%){hot_tag}"
@@ -624,14 +628,14 @@ def format_wrap_embed(
                     "inline": True,
                 })
 
-    # 3. 依照產業族群分類呈現 (依平均強弱排序並標示 🟢/🔴 燈號)
+    # 3. 依照產業族群分類呈現 (依對數市值加權與廣度排序並標示台灣紅漲綠跌燈號)
     sector_groups = market_data.get("sector_groups", [])
     ranked_groups = []
     for group in sector_groups:
-        avg_pct, strength_label = compute_sector_metrics(group.get("quotes", []))
-        ranked_groups.append((avg_pct, strength_label, group))
+        rank_score, strength_label = compute_sector_metrics(group.get("quotes", []))
+        ranked_groups.append((rank_score, strength_label, group))
 
-    # 依平均漲跌幅由強至弱排序 (主流強勢族群排在最前面)
+    # 依廣度一致性加權排序分由強至弱排序 (主流強勢族群排在最前面)
     ranked_groups.sort(key=lambda x: x[0], reverse=True)
 
     if ranked_groups:

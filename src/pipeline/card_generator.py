@@ -373,31 +373,71 @@ def _fallback_us_movers_from_sectors(
 
 def _rank_sectors(sector_groups: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """
-    計算各產業族群平均漲跌幅，並回傳 (強勢 Top 3, 弱勢 Top 3)。
-    僅統計有效報價成分股；族群數量少於 6 時依正負漲跌幅分流避免誤置。
+    透過共用函式 compute_sector_strength 計算各產業族群之「對數市值加權漲跌幅」與
+    「漲跌家數廣度一致性排序分 (rank_score)」，並回傳 (強勢 Top 3, 弱勢 Top 3)。
+    - 優先僅納入 is_eligible (有效成分股 >= 2 檔) 之族群參與強弱排行；若全體皆無則退回全部。
+    - 依 (rank_score, avg_pct) 由高至低排序；族群少於 6 時依正負分流避免誤置。
     """
-    ranked: List[Dict[str, Any]] = []
+    try:
+        from src.data_sources.market import compute_sector_strength
+    except Exception:
+        compute_sector_strength = None  # type: ignore[assignment]
+
+    all_items: List[Dict[str, Any]] = []
     for grp in sector_groups or []:
-        valid_q = [q for q in grp.get("quotes", []) if q.get("status") == "ok"]
-        if not valid_q:
-            continue
-        avg_pct = sum(float(q.get("change_percent", 0.0)) for q in valid_q) / len(valid_q)
-        ranked.append({
+        quotes = grp.get("quotes", [])
+        if compute_sector_strength is not None:
+            metrics = compute_sector_strength(quotes)
+            total_count = int(metrics.get("total_count", 0))
+            if total_count <= 0:
+                continue
+            weighted_pct = float(metrics.get("weighted_pct", 0.0))
+            rank_score = float(metrics.get("rank_score", weighted_pct))
+            up_count = int(metrics.get("up_count", 0))
+            down_count = int(metrics.get("down_count", 0))
+            breadth_label = str(metrics.get("breadth_label", f"{up_count}/{total_count}紅"))
+            is_eligible = bool(metrics.get("is_eligible", total_count >= 2))
+        else:
+            # 安全備援：若無法載入共用行情模組時退回等權＋廣度一致性計算
+            valid_q = [q for q in quotes if q.get("status") == "ok"]
+            total_count = len(valid_q)
+            if total_count <= 0:
+                continue
+            pcts = [float(q.get("change_percent", 0.0)) for q in valid_q]
+            weighted_pct = round(sum(pcts) / total_count, 2)
+            up_count = sum(1 for p in pcts if p > 0.0)
+            down_count = sum(1 for p in pcts if p < 0.0)
+            aligned_ratio = (up_count / total_count) if weighted_pct >= 0.0 else (down_count / total_count)
+            rank_score = round(weighted_pct * (0.5 + 0.5 * aligned_ratio), 3)
+            breadth_label = f"{up_count}/{total_count}紅"
+            is_eligible = total_count >= 2
+
+        all_items.append({
             "name": _shorten_sector_name(grp.get("sector_name", "一般族群"), max_chars=16),
-            "avg_pct": round(avg_pct, 2),
-            "count": len(valid_q),
+            "avg_pct": weighted_pct,
+            "rank_score": rank_score,
+            "up_count": up_count,
+            "down_count": down_count,
+            "total_count": total_count,
+            "breadth_label": breadth_label,
+            "is_eligible": is_eligible,
+            "count": total_count,
         })
 
-    if not ranked:
+    if not all_items:
         return [], []
 
-    ranked.sort(key=lambda x: x["avg_pct"], reverse=True)
-    if len(ranked) >= 6:
-        top_strong = ranked[:3]
-        top_weak = list(reversed(ranked[-3:]))
+    # 僅納入有效成分股 >= 2 檔之族群進排行；若全體皆未達標則退回全部避免空白
+    eligible = [s for s in all_items if s["is_eligible"]]
+    pool = eligible if eligible else all_items
+
+    pool.sort(key=lambda x: (x["rank_score"], x["avg_pct"]), reverse=True)
+    if len(pool) >= 6:
+        top_strong = pool[:3]
+        top_weak = list(reversed(pool[-3:]))
     else:
-        positives = [s for s in ranked if s["avg_pct"] >= 0]
-        negatives = [s for s in ranked if s["avg_pct"] < 0]
+        positives = [s for s in pool if s["rank_score"] >= 0]
+        negatives = [s for s in pool if s["rank_score"] < 0]
         top_strong = positives[:3]
         top_weak = list(reversed(negatives))[:3]
     return top_strong, top_weak
@@ -696,24 +736,26 @@ def _build_wrap_prompt(digest: Dict[str, Any]) -> str:
             "版面留白充裕、雙欄大字清晰銳利無雜訊。"
         )
 
-    strong_line = "、".join(
-        f"{s['name']}({_fmt_pct(s['avg_pct'])})" for s in digest["strong_sectors"][:3]
-    )
-    weak_line = "、".join(
-        f"{s['name']}({_fmt_pct(s['avg_pct'])})" for s in digest["weak_sectors"][:3]
-    )
+    def _fmt_sector_prompt_item(sec: Dict[str, Any]) -> str:
+        breadth = sec.get("breadth_label", "").strip()
+        if breadth:
+            return f"{sec['name']}({_fmt_pct(sec['avg_pct'])} {breadth})"
+        return f"{sec['name']}({_fmt_pct(sec['avg_pct'])})"
+
+    strong_line = "、".join(_fmt_sector_prompt_item(s) for s in digest["strong_sectors"][:3])
+    weak_line = "、".join(_fmt_sector_prompt_item(s) for s in digest["weak_sectors"][:3])
     us_line = "｜".join(
         f"{u['symbol']} {_fmt_pct(u['change_percent'])}" for u in digest["us_premarket"][:4]
     )
     return (
         "請設計一張橫式寬版 3:2 雙欄深色現代金融儀表板資訊圖卡（背景 #0D1117、圓角卡片 #161B22；"
         "嚴格採用台灣股市配色「紅漲綠跌」：上漲與買超使用紅色 #FF5252、下跌與賣超使用綠色 #2ECC71、重點標籤金色 #F59E0B），"
-        "所有中文嚴格使用台灣正體中文（繁體字）與大字號現代粗黑體（Sans-serif），逐字精準呈現所有數字與正負號，切勿自行擴充個股清單：\n\n"
+        "所有中文嚴格使用台灣正體中文（繁體字）與大字號現代粗黑體（Sans-serif），逐字精準呈現所有數字、正負號與家數廣度，切勿自行擴充個股清單：\n\n"
         f"【標題】台股盤後綜述 ({digest['date_iso']})\n"
         f"【左欄－大盤收盤】{tw_line}\n"
         f"【左欄－三大法人】{inst_line}\n"
-        f"【左欄－強勢族群】{strong_line}\n"
-        f"【左欄－弱勢族群】{weak_line}\n"
+        f"【左欄－強勢族群（對數市值加權＋廣度排序）】{strong_line}\n"
+        f"【左欄－弱勢族群（對數市值加權＋廣度排序）】{weak_line}\n"
         f"【右欄－{digest['us_title']}】{us_line}\n"
         f"【右欄－AI 盤後重點】\n{bullets_text}\n"
         "雙欄大字版面清晰、適合 Discord 寬幅大圖直覺閱讀、頁尾附小字「僅供研究參考，不構成投資建議」。"
@@ -1958,7 +2000,7 @@ def _render_wrap_card_local(digest: Dict[str, Any]) -> bytes:
         sec3_y = inst_y + 96 + 24
 
     # --- 左欄 3：強弱勢產業族群 Top 3 並排對比 (Y = 656..1002) ---
-    _draw_section_header(draw, left_x, sec3_y, left_w, "強弱勢產業族群 Top 3", theme["info"], theme, subtitle="成分股平均漲跌幅（已精簡個股明細）")
+    _draw_section_header(draw, left_x, sec3_y, left_w, "強弱勢產業族群 Top 3", theme["info"], theme, subtitle="對數市值加權 · 廣度排序")
     sec_grid_y = sec3_y + 38
     sec_box_h = 1002 - sec_grid_y  # 308px
     half_w = (left_w - gap) / 2  # 404px
@@ -1975,17 +2017,64 @@ def _render_wrap_card_local(digest: Dict[str, Any]) -> bytes:
             draw.text((_s(px + 20), _s(sec_grid_y + sec_box_h / 2 + 12)), "暫無符合條件族群", font=_load_font(17, "regular"), fill=theme["text_muted"], anchor="lm")
             return
 
-        f_sn = _load_font(20, "bold")
-        f_sp = _load_font(21, "bold")
+        f_sn = _load_font(19, "bold")
+        f_sp = _load_font(20, "bold")
+        f_bd = _load_font(13, "bold")
         row_start = sec_grid_y + 74
         row_step = min(78, (sec_box_h - 86) / 3)
 
         for idx, sec in enumerate(items[:3]):
             ry = row_start + idx * row_step
             s_fg, _, _, _ = _status_colors(sec["avg_pct"], theme)
-            draw.text((_s(px + 18), _s(ry + 6)), _fit_single_line(draw, sec["name"], f_sn, half_w - 134), font=f_sn, fill=theme["text_primary"], anchor="lm")
-            draw.text((_s(px + half_w - 18), _s(ry + 6)), _fmt_pct(sec["avg_pct"]), font=f_sp, fill=s_fg, anchor="rm")
 
+            # 1. 最右側：對數市值加權漲跌幅（先量測實際像素寬度供左側精確扣除）
+            pct_str = _fmt_pct(sec["avg_pct"])
+            pct_w = draw.textlength(pct_str, font=f_sp) / SUPERSAMPLE_SCALE
+            pct_right_x = px + half_w - 18
+            draw.text((_s(pct_right_x), _s(ry + 6)), pct_str, font=f_sp, fill=s_fg, anchor="rm")
+
+            # 2. 中右方：家數廣度膠囊（如 4/4紅、0/3紅），依多空家數自動上色
+            breadth_label = str(sec.get("breadth_label", "")).strip()
+            pill_w = 0.0
+            gap_pill_pct = 10.0
+            gap_name_pill = 10.0
+            if breadth_label:
+                up_cnt = int(sec.get("up_count", 0))
+                down_cnt = int(sec.get("down_count", 0))
+                if up_cnt > down_cnt:
+                    b_fg, b_bg, b_bd = theme["up"], theme["up_bg"], theme["up_border"]
+                elif down_cnt > up_cnt:
+                    b_fg, b_bg, b_bd = theme["down"], theme["down_bg"], theme["down_border"]
+                else:
+                    b_fg, b_bg, b_bd = theme["flat"], theme["flat_bg"], theme["flat_border"]
+
+                pill_right_x = pct_right_x - pct_w - gap_pill_pct
+                pill_w = _draw_pill_badge(
+                    draw,
+                    pill_right_x,
+                    ry - 6,  # 高度 24，中心精準對齊 ry + 6
+                    breadth_label,
+                    f_bd,
+                    b_fg,
+                    b_bg,
+                    b_bd,
+                    pad_x=8,
+                    height=24,
+                    align_right=True,
+                )
+
+            # 3. 最左側：族群名稱動態扣除右側「百分比＋廣度膠囊＋間距」，數學保證絕不重疊
+            reserved_right = pct_w + (gap_pill_pct + pill_w + gap_name_pill if breadth_label else gap_name_pill)
+            name_max_w = max(90.0, (half_w - 36) - reserved_right)
+            draw.text(
+                (_s(px + 18), _s(ry + 6)),
+                _fit_single_line(draw, sec["name"], f_sn, name_max_w),
+                font=f_sn,
+                fill=theme["text_primary"],
+                anchor="lm",
+            )
+
+            # 4. 下方水平強度長條圖（與膠囊底部保留 12px 淨空）
             bx = px + 18
             by = ry + 30
             bw = half_w - 36

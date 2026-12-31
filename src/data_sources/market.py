@@ -4,6 +4,8 @@
 """
 
 import logging
+import math
+import statistics
 from typing import Any, Dict, List, Optional
 import requests
 import yfinance as yf
@@ -14,20 +16,28 @@ logger = logging.getLogger(__name__)
 
 def fetch_ticker_quote(symbol: str, display_name: Optional[str] = None) -> Dict[str, Any]:
     """
-    擷取單一標的之最新行情資訊（最新價、前日收盤價、漲跌金額、漲跌幅 %）。
+    擷取單一標的之最新行情資訊（最新價、前日收盤價、漲跌金額、漲跌幅 % 與市值）。
+    市值順帶由 fast_info 讀取，絕不額外呼叫慢速 ticker.info 以避免拖慢全表抓取。
     """
     name = display_name or symbol
     try:
         ticker = yf.Ticker(symbol)
         fast_info = getattr(ticker, "fast_info", None)
-        
+
         current_price = None
         previous_close = None
-        
+        market_cap = 0.0
+
         if fast_info:
             current_price = getattr(fast_info, "last_price", None)
             previous_close = getattr(fast_info, "previous_close", None)
-        
+            try:
+                raw_mcap = getattr(fast_info, "market_cap", None)
+                if raw_mcap is not None and math.isfinite(float(raw_mcap)) and float(raw_mcap) > 0:
+                    market_cap = float(raw_mcap)
+            except Exception:
+                market_cap = 0.0
+
         # 若 fast_info 未能取得，嘗試讀取最近 2 個交易日的歷史資料
         if current_price is None or previous_close is None:
             hist = ticker.history(period="5d")
@@ -47,6 +57,11 @@ def fetch_ticker_quote(symbol: str, display_name: Optional[str] = None) -> Dict[
                 if len(alt_hist) >= 2:
                     current_price = float(alt_hist["Close"].iloc[-1])
                     previous_close = float(alt_hist["Close"].iloc[-2])
+                if market_cap <= 0.0:
+                    alt_fast = getattr(alt_ticker, "fast_info", None)
+                    raw_alt_mcap = getattr(alt_fast, "market_cap", None) if alt_fast else None
+                    if raw_alt_mcap is not None and math.isfinite(float(raw_alt_mcap)) and float(raw_alt_mcap) > 0:
+                        market_cap = float(raw_alt_mcap)
             except Exception:
                 pass
 
@@ -61,6 +76,7 @@ def fetch_ticker_quote(symbol: str, display_name: Optional[str] = None) -> Dict[
                 "change": round(change, 2),
                 "change_percent": round(change_percent, 2),
                 "is_up": change >= 0,
+                "market_cap": float(market_cap or 0.0),
                 "status": "ok",
             }
         else:
@@ -72,6 +88,7 @@ def fetch_ticker_quote(symbol: str, display_name: Optional[str] = None) -> Dict[
                 "change": 0.0,
                 "change_percent": 0.0,
                 "is_up": True,
+                "market_cap": 0.0,
                 "status": "unavailable",
             }
     except Exception as e:
@@ -83,8 +100,88 @@ def fetch_ticker_quote(symbol: str, display_name: Optional[str] = None) -> Dict[
             "change": 0.0,
             "change_percent": 0.0,
             "is_up": True,
+            "market_cap": 0.0,
             "status": "error",
         }
+
+
+def compute_sector_strength(quotes: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """
+    計算產業族群「對數市值加權漲跌幅」與「漲跌家數廣度一致性排序分」：
+    - 僅統計 status == "ok" 之有效成分股。
+    - 對數市值權重：有效 market_cap > 0 者取 math.log10(max(market_cap, 10.0))；
+      缺少市值之個股以同族群有效權重中位數補齊（若全缺則改用 1.0 等權計算）。
+    - 廣度一致性係數：consistency = 0.5 + 0.5 * aligned_ratio（0.5 ~ 1.0），
+      全族群齊漲／齊跌為 1.0，單股拉抬／重挫自動降權。
+    - 入榜資格：有效成分股 total_count >= 2 方設為 is_eligible=True。
+    """
+    valid_q = [q for q in quotes if q.get("status") == "ok"]
+    total_count = len(valid_q)
+    if total_count == 0:
+        return {
+            "weighted_pct": 0.0,
+            "rank_score": 0.0,
+            "up_count": 0,
+            "down_count": 0,
+            "total_count": 0,
+            "breadth_label": "0/0紅",
+            "is_eligible": False,
+        }
+
+    pcts: List[float] = []
+    raw_weights: List[Optional[float]] = []
+    valid_weights: List[float] = []
+
+    for q in valid_q:
+        try:
+            pct = float(q.get("change_percent", 0.0))
+            if not math.isfinite(pct):
+                pct = 0.0
+        except (TypeError, ValueError):
+            pct = 0.0
+        pcts.append(pct)
+
+        w: Optional[float] = None
+        try:
+            mcap = float(q.get("market_cap") or 0.0)
+            if math.isfinite(mcap) and mcap > 0.0:
+                w = math.log10(max(mcap, 10.0))
+                valid_weights.append(w)
+        except (TypeError, ValueError):
+            w = None
+        raw_weights.append(w)
+
+    # 缺市值個股取同族群有效權重中位數，若全族群無市值數據則退回等權 1.0
+    fallback_weight = statistics.median(valid_weights) if valid_weights else 1.0
+    weights = [w if w is not None else fallback_weight for w in raw_weights]
+
+    total_weight = sum(weights)
+    weighted_pct = (
+        sum(w * p for w, p in zip(weights, pcts)) / total_weight
+        if total_weight > 0.0
+        else 0.0
+    )
+
+    # 統計漲跌家數廣度與方向一致性加權分
+    up_count = sum(1 for p in pcts if p > 0.0)
+    down_count = sum(1 for p in pcts if p < 0.0)
+    breadth_label = f"{up_count}/{total_count}紅"
+
+    aligned_ratio = (
+        (up_count / total_count) if weighted_pct >= 0.0 else (down_count / total_count)
+    )
+    consistency = 0.5 + 0.5 * aligned_ratio
+    rank_score = weighted_pct * consistency
+
+    return {
+        "weighted_pct": round(weighted_pct, 2),
+        "rank_score": round(rank_score, 3),
+        "up_count": up_count,
+        "down_count": down_count,
+        "total_count": total_count,
+        "breadth_label": breadth_label,
+        "is_eligible": total_count >= 2,
+    }
 
 
 def get_sector_quotes(

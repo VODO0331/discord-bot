@@ -320,18 +320,47 @@ def summarize_wrap(
     else:
         inst_line = "（今日證交所三大法人數據尚未更新或擷取異常）"
 
-    # 整理今日強弱產業族群概況供 AI 精準解讀資金輪動
-    sector_avgs = []
+    # 透過共用對數市值加權＋漲跌家數廣度算法整理台股強弱勢族群前 3 名（排除 < 2 檔族群）
+    from src.data_sources.market import compute_sector_strength
+
+    all_sectors: List[Dict[str, Any]] = []
     for grp in market_data.get("sector_groups", []):
-        valid_q = [q for q in grp.get("quotes", []) if q.get("status") == "ok"]
-        if valid_q:
-            avg_p = sum(float(q.get("change_percent", 0.0)) for q in valid_q) / len(valid_q)
-            sector_avgs.append((avg_p, grp.get("sector_name", "")))
-    sector_avgs.sort(key=lambda x: x[0], reverse=True)
-    if sector_avgs:
-        top_str = "、".join([f"{n} ({'+' if p >= 0 else ''}{p:.2f}%)" for p, n in sector_avgs[:3]])
-        bot_str = "、".join([f"{n} ({'+' if p >= 0 else ''}{p:.2f}%)" for p, n in sector_avgs[-3:]])
-        sector_line = f"強勢族群前 3：{top_str}｜弱勢族群前 3：{bot_str}"
+        strength = compute_sector_strength(grp.get("quotes", []))
+        if strength["total_count"] > 0:
+            all_sectors.append({
+                "name": grp.get("sector_name", ""),
+                "weighted_pct": strength["weighted_pct"],
+                "rank_score": strength["rank_score"],
+                "breadth_label": strength["breadth_label"],
+                "is_eligible": strength["is_eligible"],
+            })
+
+    # 優先取有效成分股 >= 2 檔之合格族群；若全體皆不足 2 檔則安全降級使用全部有效族群
+    eligible_sectors = [s for s in all_sectors if s["is_eligible"]] or all_sectors
+    eligible_sectors.sort(key=lambda s: s["rank_score"], reverse=True)
+
+    def _fmt_sector_item(item: Dict[str, Any]) -> str:
+        wp = item["weighted_pct"]
+        sg = "+" if wp >= 0 else ""
+        return f"{item['name']} ({sg}{wp:.2f}%, {item['breadth_label']})"
+
+    if eligible_sectors:
+        if len(eligible_sectors) >= 6:
+            top_items = eligible_sectors[:3]
+            bot_items = list(reversed(eligible_sectors[-3:]))
+        else:
+            top_items = [s for s in eligible_sectors if s["weighted_pct"] >= 0][:3]
+            bot_items = sorted(
+                [s for s in eligible_sectors if s["weighted_pct"] < 0],
+                key=lambda s: s["rank_score"],
+            )[:3]
+
+        top_str = "、".join(_fmt_sector_item(s) for s in top_items) if top_items else "（無明顯強勢族群）"
+        bot_str = "、".join(_fmt_sector_item(s) for s in bot_items) if bot_items else "（無明顯弱勢族群）"
+        sector_line = (
+            f"強勢族群前 3（對數市值加權·廣度排序）：{top_str}｜"
+            f"弱勢族群前 3：{bot_str}"
+        )
     else:
         sector_line = "（暫無產業族群強弱統計）"
 
@@ -349,14 +378,14 @@ def summarize_wrap(
     if compact:
         style_instruction = """請以正體中文撰寫極簡版 3 條核心重點（將搭配視覺圖卡推播，切勿冗長展開完整數據列表）：
 - 📊 **盤後結構與籌碼**：1~2 句點出大盤結構與外資／投信動向（明確判讀土洋對作、同步偏多或主力調節）。
-- 💡 **族群輪動與焦點**：1~2 句歸納強弱族群資金聚焦方向與關鍵供應鏈新聞。
+- 💡 **族群輪動與焦點**：1~2 句結合強弱族群加權漲跌幅與漲跌家數廣度（明確區分全族群齊漲／齊跌或僅單股拉抬），歸納資金聚焦與供應鏈新聞。
 - 🇺🇸 **今晚美股前瞻**：1 句結合盤前指標股提醒今晚美股開盤關鍵觀察點。
 
 總字數嚴格控制在 140~210 字之間，精煉俐落、客觀專業。"""
     else:
         style_instruction = """請以正體中文撰寫，包含以下三個段落（精簡條列）：
 1. 📊 **台股盤後結構與三大法人籌碼研判**：結合加權指數漲跌與外資、投信、自營商實際買賣超金額，明確解讀今日是「土洋對作」、「法人同步偏多」還是「主力資金調節偏空」。
-2. 💡 **族群脈絡與焦點新聞**：結合今日新聞歸納資金聚焦重點與供應鏈焦點。
+2. 💡 **族群脈絡與焦點新聞**：結合強弱族群對數市值加權漲跌幅、家數廣度（明確區分全面齊漲／齊跌或單股拉抬）與今日新聞歸納資金聚焦與供應鏈焦點。
 3. 🇺🇸 **今晚美股開盤前瞻**：結合上述美股盤前／延長時段指標股表現，提醒今晚美股開盤重點關注方向。
 
 字數控制在 250~380 字之間，客觀專業。"""
