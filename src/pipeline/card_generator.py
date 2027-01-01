@@ -12,6 +12,7 @@ import base64
 import glob
 import io
 import logging
+import math
 import os
 import re
 from datetime import datetime, timedelta, timezone
@@ -211,6 +212,18 @@ def _fmt_pct(pct: Any) -> str:
     return f"{sign}{val:.2f}%"
 
 
+def _fmt_pct_short(pct: Any) -> str:
+    """將族群代表個股漲跌幅格式化為精簡一位小數百分比字串（如 +4.2%、-3.1%）"""
+    try:
+        val = float(pct)
+    except (TypeError, ValueError):
+        return "0.0%"
+    if not math.isfinite(val):
+        return "0.0%"
+    sign = "+" if val > 0 else ""
+    return f"{sign}{val:.1f}%"
+
+
 def _fmt_yi(val: Any) -> str:
     """將台股三大法人買賣超金額格式化為億元字串"""
     try:
@@ -377,6 +390,7 @@ def _rank_sectors(sector_groups: List[Dict[str, Any]]) -> Tuple[List[Dict[str, A
     「漲跌家數廣度一致性排序分 (rank_score)」，並回傳 (強勢 Top 3, 弱勢 Top 3)。
     - 優先僅納入 is_eligible (有效成分股 >= 2 檔) 之族群參與強弱排行；若全體皆無則退回全部。
     - 依 (rank_score, avg_pct) 由高至低排序；族群少於 6 時依正負分流避免誤置。
+    - 強勢族群自動萃取漲幅前 2 檔領漲代表股；弱勢族群自動萃取跌幅最重前 2 檔領跌代表股（存入 top_stocks）。
     """
     try:
         from src.data_sources.market import compute_sector_strength
@@ -386,6 +400,31 @@ def _rank_sectors(sector_groups: List[Dict[str, Any]]) -> Tuple[List[Dict[str, A
     all_items: List[Dict[str, Any]] = []
     for grp in sector_groups or []:
         quotes = grp.get("quotes", [])
+
+        # 萃取該族群所有有效成分股供後續挑出代表領漲／領跌股（依代號去重避免重複顯示）
+        valid_stocks: List[Dict[str, Any]] = []
+        seen_symbols = set()
+        for q in quotes:
+            if q.get("status") != "ok":
+                continue
+            sym = str(q.get("symbol", "")).strip()
+            sym_key = sym.upper()
+            if sym_key and sym_key in seen_symbols:
+                continue
+            if sym_key:
+                seen_symbols.add(sym_key)
+            try:
+                q_pct = float(q.get("change_percent", 0.0))
+                if not math.isfinite(q_pct):
+                    q_pct = 0.0
+            except (TypeError, ValueError):
+                q_pct = 0.0
+            valid_stocks.append({
+                "symbol": sym,
+                "name": _shorten_stock_name(q.get("name") or sym, max_chars=8),
+                "change_percent": round(q_pct, 2),
+            })
+
         if compute_sector_strength is not None:
             metrics = compute_sector_strength(quotes)
             total_count = int(metrics.get("total_count", 0))
@@ -399,11 +438,10 @@ def _rank_sectors(sector_groups: List[Dict[str, Any]]) -> Tuple[List[Dict[str, A
             is_eligible = bool(metrics.get("is_eligible", total_count >= 2))
         else:
             # 安全備援：若無法載入共用行情模組時退回等權＋廣度一致性計算
-            valid_q = [q for q in quotes if q.get("status") == "ok"]
-            total_count = len(valid_q)
+            total_count = len(valid_stocks)
             if total_count <= 0:
                 continue
-            pcts = [float(q.get("change_percent", 0.0)) for q in valid_q]
+            pcts = [float(s["change_percent"]) for s in valid_stocks]
             weighted_pct = round(sum(pcts) / total_count, 2)
             up_count = sum(1 for p in pcts if p > 0.0)
             down_count = sum(1 for p in pcts if p < 0.0)
@@ -422,6 +460,7 @@ def _rank_sectors(sector_groups: List[Dict[str, Any]]) -> Tuple[List[Dict[str, A
             "breadth_label": breadth_label,
             "is_eligible": is_eligible,
             "count": total_count,
+            "_valid_stocks": valid_stocks,
         })
 
     if not all_items:
@@ -433,13 +472,27 @@ def _rank_sectors(sector_groups: List[Dict[str, Any]]) -> Tuple[List[Dict[str, A
 
     pool.sort(key=lambda x: (x["rank_score"], x["avg_pct"]), reverse=True)
     if len(pool) >= 6:
-        top_strong = pool[:3]
-        top_weak = list(reversed(pool[-3:]))
+        raw_strong = pool[:3]
+        raw_weak = list(reversed(pool[-3:]))
     else:
         positives = [s for s in pool if s["rank_score"] >= 0]
         negatives = [s for s in pool if s["rank_score"] < 0]
-        top_strong = positives[:3]
-        top_weak = list(reversed(negatives))[:3]
+        raw_strong = positives[:3]
+        raw_weak = list(reversed(negatives))[:3]
+
+    def _attach_top_stocks(items: List[Dict[str, Any]], pick_leaders: bool) -> List[Dict[str, Any]]:
+        """依強勢領漲或弱勢領跌方向，自有效成分股萃取前 2 檔代表個股並清理暫存鍵"""
+        out: List[Dict[str, Any]] = []
+        for sec in items:
+            stocks = list(sec.get("_valid_stocks") or [])
+            stocks.sort(key=lambda s: float(s.get("change_percent", 0.0)), reverse=pick_leaders)
+            cleaned = {k: v for k, v in sec.items() if k != "_valid_stocks"}
+            cleaned["top_stocks"] = stocks[:2]
+            out.append(cleaned)
+        return out
+
+    top_strong = _attach_top_stocks(raw_strong, pick_leaders=True)
+    top_weak = _attach_top_stocks(raw_weak, pick_leaders=False)
     return top_strong, top_weak
 
 
@@ -738,9 +791,19 @@ def _build_wrap_prompt(digest: Dict[str, Any]) -> str:
 
     def _fmt_sector_prompt_item(sec: Dict[str, Any]) -> str:
         breadth = sec.get("breadth_label", "").strip()
-        if breadth:
-            return f"{sec['name']}({_fmt_pct(sec['avg_pct'])} {breadth})"
-        return f"{sec['name']}({_fmt_pct(sec['avg_pct'])})"
+        head = (
+            f"{sec['name']}({_fmt_pct(sec['avg_pct'])} {breadth})"
+            if breadth
+            else f"{sec['name']}({_fmt_pct(sec['avg_pct'])})"
+        )
+        top_stocks = sec.get("top_stocks") or []
+        if top_stocks:
+            stk_str = "/".join(
+                f"{st['name']}{_fmt_pct_short(st['change_percent'])}"
+                for st in top_stocks[:2]
+            )
+            return f"{head}[{stk_str}]"
+        return head
 
     strong_line = "、".join(_fmt_sector_prompt_item(s) for s in digest["strong_sectors"][:3])
     weak_line = "、".join(_fmt_sector_prompt_item(s) for s in digest["weak_sectors"][:3])
@@ -750,12 +813,12 @@ def _build_wrap_prompt(digest: Dict[str, Any]) -> str:
     return (
         "請設計一張橫式寬版 3:2 雙欄深色現代金融儀表板資訊圖卡（背景 #0D1117、圓角卡片 #161B22；"
         "嚴格採用台灣股市配色「紅漲綠跌」：上漲與買超使用紅色 #FF5252、下跌與賣超使用綠色 #2ECC71、重點標籤金色 #F59E0B），"
-        "所有中文嚴格使用台灣正體中文（繁體字）與大字號現代粗黑體（Sans-serif），逐字精準呈現所有數字、正負號與家數廣度，切勿自行擴充個股清單：\n\n"
+        "所有中文嚴格使用台灣正體中文（繁體字）與大字號現代粗黑體（Sans-serif），逐字精準呈現所有數字、正負號、家數廣度與代表個股，切勿額外擴充清單：\n\n"
         f"【標題】台股盤後綜述 ({digest['date_iso']})\n"
         f"【左欄－大盤收盤】{tw_line}\n"
         f"【左欄－三大法人】{inst_line}\n"
-        f"【左欄－強勢族群（對數市值加權＋廣度排序）】{strong_line}\n"
-        f"【左欄－弱勢族群（對數市值加權＋廣度排序）】{weak_line}\n"
+        f"【左欄－強勢族群（對數市值加權＋廣度排序＋代表股）】{strong_line}\n"
+        f"【左欄－弱勢族群（對數市值加權＋廣度排序＋代表股）】{weak_line}\n"
         f"【右欄－{digest['us_title']}】{us_line}\n"
         f"【右欄－AI 盤後重點】\n{bullets_text}\n"
         "雙欄大字版面清晰、適合 Discord 寬幅大圖直覺閱讀、頁尾附小字「僅供研究參考，不構成投資建議」。"
@@ -1932,31 +1995,32 @@ def _render_wrap_card_local(digest: Dict[str, Any]) -> bytes:
     right_w = content_w - left_w - 24  # 672
     gap = 16
 
-    # --- 左欄 1：台灣加權指數超大字卡 (Y = 128..288) ---
+    # --- 左欄 1：台灣加權指數超大字卡 (Y = 128..272) ---
     hero_y = 128
-    hero_h = 160
+    hero_h = 144
     tw_fg, tw_bg, tw_bd, tw_trend = _status_colors(tw["change_percent"], theme)
     _draw_rounded_card(draw, left_x, hero_y, left_w, hero_h, radius=16, fill=theme["tile"], outline=tw_bd, outline_width=1.7)
-    _draw_rounded_card(draw, left_x + 14, hero_y + 20, 8, hero_h - 40, radius=4, fill=tw_fg)
+    _draw_rounded_card(draw, left_x + 14, hero_y + 18, 8, hero_h - 36, radius=4, fill=tw_fg)
 
-    draw.text((_s(left_x + 38), _s(hero_y + 38)), "台灣加權指數  TAIEX (^TWII)", font=_load_font(22, "bold"), fill=theme["text_secondary"], anchor="lm")
-    draw.text((_s(left_x + 38), _s(hero_y + 104)), _fmt_price(tw["price"]), font=_load_font(58, "bold"), fill=theme["text_primary"], anchor="lm")
+    draw.text((_s(left_x + 38), _s(hero_y + 34)), "台灣加權指數  TAIEX (^TWII)", font=_load_font(21, "bold"), fill=theme["text_secondary"], anchor="lm")
+    draw.text((_s(left_x + 38), _s(hero_y + 94)), _fmt_price(tw["price"]), font=_load_font(54, "bold"), fill=theme["text_primary"], anchor="lm")
 
     _draw_pill_badge(
-        draw, left_x + left_w - 24, hero_y + 26,
-        _fmt_pct(tw["change_percent"]), _load_font(34, "bold"),
-        tw_fg, tw_bg, tw_bd, pad_x=18, height=58, align_right=True, trend=tw_trend
+        draw, left_x + left_w - 24, hero_y + 22,
+        _fmt_pct(tw["change_percent"]), _load_font(32, "bold"),
+        tw_fg, tw_bg, tw_bd, pad_x=18, height=52, align_right=True, trend=tw_trend
     )
     pt_sign = "+" if tw["change"] > 0 else ""
-    draw.text((_s(left_x + left_w - 26), _s(hero_y + 116)), f"漲跌點數  {pt_sign}{tw['change']:,.2f} 點", font=_load_font(24, "bold"), fill=tw_fg, anchor="rm")
+    draw.text((_s(left_x + left_w - 26), _s(hero_y + 106)), f"漲跌點數  {pt_sign}{tw['change']:,.2f} 點", font=_load_font(22, "bold"), fill=tw_fg, anchor="rm")
 
-    # --- 左欄 2：三大法人買賣超動向 (2x2 大字卡，Y = 308..634) ---
+    # --- 左欄 2：三大法人買賣超動向 (2x2 大字卡，Y = 290..584) ---
     inst = digest.get("institutional")
     inst_sub = f"資料日期 {inst['date']}｜單位：億元" if inst else "TWSE 官方籌碼數據"
-    _draw_section_header(draw, left_x, 308, left_w, "三大法人買賣超動向", theme["accent"], theme, subtitle=inst_sub)
-    inst_y = 346
+    _draw_section_header(draw, left_x, 290, left_w, "三大法人買賣超動向", theme["accent"], theme, subtitle=inst_sub)
+    inst_y = 326
     inst_card_w = (left_w - gap) / 2  # 404px
-    inst_card_h = 136
+    inst_card_h = 122
+    inst_row_gap = 14
 
     if inst:
         inst_cards = [
@@ -1966,43 +2030,43 @@ def _render_wrap_card_local(digest: Dict[str, Any]) -> bytes:
             ("三大法人合計", inst["total"], "籌碼流向總計", True),
         ]
         max_abs_inst = max([abs(c[1]) for c in inst_cards] + [1.0])
-        f_in_t = _load_font(20, "bold")
-        f_in_v = _load_font(34, "bold")
-        f_in_tag = _load_font(15, "bold")
-        f_in_sub = _load_font(14, "regular")
+        f_in_t = _load_font(19, "bold")
+        f_in_v = _load_font(32, "bold")
+        f_in_tag = _load_font(14, "bold")
+        f_in_sub = _load_font(13, "regular")
 
         for i, (label, val, sub_txt, is_total) in enumerate(inst_cards):
             col, row = i % 2, i // 2
             ix = left_x + col * (inst_card_w + gap)
-            iy = inst_y + row * (inst_card_h + gap)
+            iy = inst_y + row * (inst_card_h + inst_row_gap)
             fg, bg, bd, _ = _status_colors(val, theme)
             _draw_rounded_card(draw, ix, iy, inst_card_w, inst_card_h, radius=14, fill=theme["tile"] if is_total else theme["card"], outline=bd if is_total else theme["border"], outline_width=1.6 if is_total else 1.1)
 
-            draw.text((_s(ix + 20), _s(iy + 28)), label, font=f_in_t, fill=theme["text_primary"] if is_total else theme["text_secondary"], anchor="lm")
+            draw.text((_s(ix + 20), _s(iy + 24)), label, font=f_in_t, fill=theme["text_primary"] if is_total else theme["text_secondary"], anchor="lm")
             tag_txt = "買超" if val > 0 else ("賣超" if val < 0 else "持平")
-            _draw_pill_badge(draw, ix + inst_card_w - 18, iy + 14, tag_txt, f_in_tag, fg, bg, bd, pad_x=11, height=28, align_right=True)
+            _draw_pill_badge(draw, ix + inst_card_w - 18, iy + 11, tag_txt, f_in_tag, fg, bg, bd, pad_x=10, height=26, align_right=True)
 
-            draw.text((_s(ix + 20), _s(iy + 72)), _fit_single_line(draw, _fmt_yi(val), f_in_v, inst_card_w - 40), font=f_in_v, fill=fg, anchor="lm")
+            draw.text((_s(ix + 20), _s(iy + 64)), _fit_single_line(draw, _fmt_yi(val), f_in_v, inst_card_w - 40), font=f_in_v, fill=fg, anchor="lm")
 
             bar_x = ix + 20
-            bar_y = iy + 102
+            bar_y = iy + 90
             bar_max_w = inst_card_w - 40
-            _draw_rounded_card(draw, bar_x, bar_y, bar_max_w, 7, radius=3.5, fill=theme["divider"])
+            _draw_rounded_card(draw, bar_x, bar_y, bar_max_w, 6, radius=3, fill=theme["divider"])
             fill_w = max(10, bar_max_w * min(abs(val) / max_abs_inst, 1.0)) if val != 0 else 10
-            _draw_rounded_card(draw, bar_x, bar_y, fill_w, 7, radius=3.5, fill=fg)
+            _draw_rounded_card(draw, bar_x, bar_y, fill_w, 6, radius=3, fill=fg)
 
             if sub_txt:
-                draw.text((_s(ix + 20), _s(iy + 122)), _fit_single_line(draw, sub_txt, f_in_sub, inst_card_w - 40), font=f_in_sub, fill=theme["text_muted"], anchor="lm")
-        sec3_y = inst_y + 2 * inst_card_h + gap + 22  # 656
+                draw.text((_s(ix + 20), _s(iy + 109)), _fit_single_line(draw, sub_txt, f_in_sub, inst_card_w - 40), font=f_in_sub, fill=theme["text_muted"], anchor="lm")
+        sec3_y = inst_y + 2 * inst_card_h + inst_row_gap + 18  # 602
     else:
-        _draw_rounded_card(draw, left_x, inst_y, left_w, 96, radius=14, fill=theme["card"], outline=theme["border"])
-        draw.text((_s(left_x + 24), _s(inst_y + 48)), "今日證交所三大法人買賣超數據尚未更新或擷取異常", font=_load_font(18, "regular"), fill=theme["text_muted"], anchor="lm")
-        sec3_y = inst_y + 96 + 24
+        _draw_rounded_card(draw, left_x, inst_y, left_w, 92, radius=14, fill=theme["card"], outline=theme["border"])
+        draw.text((_s(left_x + 24), _s(inst_y + 46)), "今日證交所三大法人買賣超數據尚未更新或擷取異常", font=_load_font(18, "regular"), fill=theme["text_muted"], anchor="lm")
+        sec3_y = inst_y + 92 + 20
 
-    # --- 左欄 3：強弱勢產業族群 Top 3 並排對比 (Y = 656..1002) ---
-    _draw_section_header(draw, left_x, sec3_y, left_w, "強弱勢產業族群 Top 3", theme["info"], theme, subtitle="對數市值加權 · 廣度排序")
-    sec_grid_y = sec3_y + 38
-    sec_box_h = 1002 - sec_grid_y  # 308px
+    # --- 左欄 3：強弱勢產業族群 Top 3 並排對比含代表個股 Top 2 (Y = 602..1002) ---
+    _draw_section_header(draw, left_x, sec3_y, left_w, "強弱勢產業族群 Top 3", theme["info"], theme, subtitle="對數市值加權 · 廣度排序 · 含代表股")
+    sec_grid_y = sec3_y + 36  # 638
+    sec_box_h = 1002 - sec_grid_y  # 364px
     half_w = (left_w - gap) / 2  # 404px
 
     strong = digest["strong_sectors"]
@@ -2011,7 +2075,7 @@ def _render_wrap_card_local(digest: Dict[str, Any]) -> bytes:
 
     def _draw_sector_panel(px: float, title: str, items: List[Dict[str, Any]], h_fg: str, h_bg: str, h_bd: str) -> None:
         _draw_rounded_card(draw, px, sec_grid_y, half_w, sec_box_h, radius=14, fill=theme["card"], outline=theme["border"], outline_width=1.2)
-        _draw_pill_badge(draw, px + 18, sec_grid_y + 16, title, _load_font(16, "bold"), h_fg, h_bg, h_bd, pad_x=12, height=32)
+        _draw_pill_badge(draw, px + 18, sec_grid_y + 14, title, _load_font(15, "bold"), h_fg, h_bg, h_bd, pad_x=12, height=30)
 
         if not items:
             draw.text((_s(px + 20), _s(sec_grid_y + sec_box_h / 2 + 12)), "暫無符合條件族群", font=_load_font(17, "regular"), fill=theme["text_muted"], anchor="lm")
@@ -2020,12 +2084,23 @@ def _render_wrap_card_local(digest: Dict[str, Any]) -> bytes:
         f_sn = _load_font(19, "bold")
         f_sp = _load_font(20, "bold")
         f_bd = _load_font(13, "bold")
-        row_start = sec_grid_y + 74
-        row_step = min(78, (sec_box_h - 86) / 3)
+        f_stk_name = _load_font(15, "medium")
+        f_stk_pct = _load_font(15, "bold")
+        f_stk_sep = _load_font(15, "bold")
+
+        # 每列高度 96.7px (364px 子卡扣除頂部標題 66px 與底部餘白 8px 後均分 3 列)
+        row_start = sec_grid_y + 66  # 704
+        row_step = min(100.0, (sec_box_h - 74) / 3.0)  # 正常情境為 96.67px
+        inner_w = half_w - 36  # 368px
 
         for idx, sec in enumerate(items[:3]):
             ry = row_start + idx * row_step
             s_fg, _, _, _ = _status_colors(sec["avg_pct"], theme)
+
+            # 列間微細分隔線（置於前排個股列下方與本排膠囊上方之中點）
+            if idx > 0:
+                div_y = ry - 16
+                draw.line([_s(px + 18), _s(div_y), _s(px + half_w - 18), _s(div_y)], fill=theme["divider"], width=_s(1))
 
             # 1. 最右側：對數市值加權漲跌幅（先量測實際像素寬度供左側精確扣除）
             pct_str = _fmt_pct(sec["avg_pct"])
@@ -2065,7 +2140,7 @@ def _render_wrap_card_local(digest: Dict[str, Any]) -> bytes:
 
             # 3. 最左側：族群名稱動態扣除右側「百分比＋廣度膠囊＋間距」，數學保證絕不重疊
             reserved_right = pct_w + (gap_pill_pct + pill_w + gap_name_pill if breadth_label else gap_name_pill)
-            name_max_w = max(90.0, (half_w - 36) - reserved_right)
+            name_max_w = max(90.0, inner_w - reserved_right)
             draw.text(
                 (_s(px + 18), _s(ry + 6)),
                 _fit_single_line(draw, sec["name"], f_sn, name_max_w),
@@ -2074,13 +2149,77 @@ def _render_wrap_card_local(digest: Dict[str, Any]) -> bytes:
                 anchor="lm",
             )
 
-            # 4. 下方水平強度長條圖（與膠囊底部保留 12px 淨空）
+            # 4. 中間：水平強度長條圖（高度 7px，與廣度膠囊底部保留 8px 淨空）
             bx = px + 18
-            by = ry + 30
-            bw = half_w - 36
-            _draw_rounded_card(draw, bx, by, bw, 10, radius=5, fill=theme["divider"])
-            fw = max(10, bw * min(abs(sec["avg_pct"]) / max_sector_pct, 1.0)) if sec["avg_pct"] != 0 else 10
-            _draw_rounded_card(draw, bx, by, fw, 10, radius=5, fill=s_fg)
+            by = ry + 26
+            _draw_rounded_card(draw, bx, by, inner_w, 7, radius=3.5, fill=theme["divider"])
+            fw = max(10, inner_w * min(abs(sec["avg_pct"]) / max_sector_pct, 1.0)) if sec["avg_pct"] != 0 else 10
+            _draw_rounded_card(draw, bx, by, fw, 7, radius=3.5, fill=s_fg)
+
+            # 5. 下方：Top 2 代表個股列（於 368px 內動態分配雙股名稱寬度，紅漲綠跌上色、絕不溢框）
+            top_stocks = list(sec.get("top_stocks") or [])[:2]
+            if top_stocks:
+                sy = ry + 54  # 距長條圖底部 (ry + 33) 淨空 13px，距下一列分隔線 (ry + 81) 淨空 19px
+                name_pct_gap = 5.0
+                sep_str = "  ·  "
+                cursor_x = px + 18
+
+                if len(top_stocks) == 1:
+                    st1 = top_stocks[0]
+                    p1_str = _fmt_pct_short(st1.get("change_percent", 0.0))
+                    p1_w = draw.textlength(p1_str, font=f_stk_pct) / SUPERSAMPLE_SCALE
+                    c1_fg, _, _, _ = _status_colors(float(st1.get("change_percent", 0.0)), theme)
+                    n1_str = _fit_single_line(draw, st1.get("name", ""), f_stk_name, max(60.0, inner_w - p1_w - name_pct_gap))
+                    n1_w = draw.textlength(n1_str, font=f_stk_name) / SUPERSAMPLE_SCALE
+                    draw.text((_s(cursor_x), _s(sy)), n1_str, font=f_stk_name, fill=theme["text_secondary"], anchor="lm")
+                    draw.text((_s(cursor_x + n1_w + name_pct_gap), _s(sy)), p1_str, font=f_stk_pct, fill=c1_fg, anchor="lm")
+                else:
+                    st1, st2 = top_stocks[0], top_stocks[1]
+                    p1_str = _fmt_pct_short(st1.get("change_percent", 0.0))
+                    p2_str = _fmt_pct_short(st2.get("change_percent", 0.0))
+                    p1_w = draw.textlength(p1_str, font=f_stk_pct) / SUPERSAMPLE_SCALE
+                    p2_w = draw.textlength(p2_str, font=f_stk_pct) / SUPERSAMPLE_SCALE
+                    sep_w = draw.textlength(sep_str, font=f_stk_sep) / SUPERSAMPLE_SCALE
+
+                    # 先扣除兩組漲跌幅、分隔符與固定間距，剩餘寬度動態配給兩檔個股名稱
+                    avail_names_w = max(80.0, inner_w - p1_w - p2_w - sep_w - name_pct_gap * 2)
+                    n1_raw = _clean_text_for_card(st1.get("name", ""))
+                    n2_raw = _clean_text_for_card(st2.get("name", ""))
+                    n1_nat = draw.textlength(n1_raw, font=f_stk_name) / SUPERSAMPLE_SCALE
+                    n2_nat = draw.textlength(n2_raw, font=f_stk_name) / SUPERSAMPLE_SCALE
+
+                    if n1_nat + n2_nat <= avail_names_w:
+                        n1_max, n2_max = n1_nat, n2_nat
+                    else:
+                        # 較短者優先保留完整寬度，餘裕全數撥給較長者
+                        half_budget = avail_names_w / 2.0
+                        if n1_nat <= half_budget:
+                            n1_max = n1_nat
+                            n2_max = max(40.0, avail_names_w - n1_max)
+                        elif n2_nat <= half_budget:
+                            n2_max = n2_nat
+                            n1_max = max(40.0, avail_names_w - n2_max)
+                        else:
+                            n1_max = half_budget
+                            n2_max = half_budget
+
+                    n1_str = _fit_single_line(draw, n1_raw, f_stk_name, n1_max)
+                    n2_str = _fit_single_line(draw, n2_raw, f_stk_name, n2_max)
+                    n1_w = draw.textlength(n1_str, font=f_stk_name) / SUPERSAMPLE_SCALE
+                    n2_w = draw.textlength(n2_str, font=f_stk_name) / SUPERSAMPLE_SCALE
+
+                    c1_fg, _, _, _ = _status_colors(float(st1.get("change_percent", 0.0)), theme)
+                    c2_fg, _, _, _ = _status_colors(float(st2.get("change_percent", 0.0)), theme)
+
+                    draw.text((_s(cursor_x), _s(sy)), n1_str, font=f_stk_name, fill=theme["text_secondary"], anchor="lm")
+                    cursor_x += n1_w + name_pct_gap
+                    draw.text((_s(cursor_x), _s(sy)), p1_str, font=f_stk_pct, fill=c1_fg, anchor="lm")
+                    cursor_x += p1_w
+                    draw.text((_s(cursor_x), _s(sy)), sep_str, font=f_stk_sep, fill=theme["text_muted"], anchor="lm")
+                    cursor_x += sep_w
+                    draw.text((_s(cursor_x), _s(sy)), n2_str, font=f_stk_name, fill=theme["text_secondary"], anchor="lm")
+                    cursor_x += n2_w + name_pct_gap
+                    draw.text((_s(cursor_x), _s(sy)), p2_str, font=f_stk_pct, fill=c2_fg, anchor="lm")
 
     _draw_sector_panel(left_x, "強勢領漲 Top 3", strong, theme["up"], theme["up_bg"], theme["up_border"])
     _draw_sector_panel(left_x + half_w + gap, "弱勢承壓 Top 3", weak, theme["down"], theme["down_bg"], theme["down_border"])

@@ -96,6 +96,25 @@ class AppConfig:
         self.daily_card_compact_text: bool = bool(daily_card.get("compact_text_mode", True))
         self.daily_card_fallback_local_render: bool = bool(daily_card.get("fallback_local_render", True))
 
+        # 台股開休市日曆參數 (國定假日與春節連假自動略過推播)
+        calendar_cfg = raw_yaml.get("market_calendar", {})
+        self.skip_tw_holidays: bool = bool(calendar_cfg.get("skip_tw_holidays", True))
+        raw_fallback = calendar_cfg.get("tw_holidays_fallback", {})
+        if isinstance(raw_fallback, dict):
+            self.tw_holidays_fallback: Dict[str, str] = {
+                str(k).strip(): (str(v).strip() or "台股國定假日休市")
+                for k, v in raw_fallback.items()
+                if str(k).strip()
+            }
+        elif isinstance(raw_fallback, list):
+            self.tw_holidays_fallback = {
+                str(item).strip(): "台股國定假日休市"
+                for item in raw_fallback
+                if str(item).strip()
+            }
+        else:
+            self.tw_holidays_fallback = {}
+
         # 環境變數與機密
         self.discord_webhook_daily_url: str = os.getenv("DISCORD_WEBHOOK_DAILY_URL", "").strip()
         self.discord_webhook_alert_url: str = os.getenv("DISCORD_WEBHOOK_ALERT_URL", "").strip()

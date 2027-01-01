@@ -14,7 +14,11 @@ from typing import Any, Dict, List, Optional
 from src.config import config
 from src.data_sources.extractor import extract_article_content
 from src.data_sources.insider import fetch_insider_transactions
-from src.data_sources.market import get_morning_market_data, get_wrap_market_data
+from src.data_sources.market import (
+    get_morning_market_data,
+    get_wrap_market_data,
+    is_tw_market_holiday,
+)
 from src.data_sources.rss import fetch_all_rss_articles
 from src.db import (
     get_recent_articles,
@@ -143,7 +147,16 @@ def handle_morning_mode(dry_run: bool = False, force: bool = False):
     tw_tz = datetime.timezone(datetime.timedelta(hours=8))
     tw_now = datetime.datetime.now(tw_tz)
     today_str = tw_now.strftime("%Y-%m-%d")
-    
+
+    # 檢查台股休市日（週末與國定假日／春節連假自動略過，不呼叫行情、不消耗 AI Token、不推播）
+    if not force and not dry_run and getattr(config, "skip_tw_holidays", True):
+        is_holiday, reason = is_tw_market_holiday(tw_now.date())
+        if is_holiday:
+            logger.info(
+                f"📅 今日 ({today_str}，{reason}) 為台股休市日，自動略過發送。(手動觸發可加 --force)"
+            )
+            return
+
     # 建立一個虛擬的 url_hash 作為當日晨報的發送紀錄
     daily_hash = get_url_hash(f"MORNING_BRIEF_{today_str}")
 
@@ -235,7 +248,16 @@ def handle_wrap_mode(dry_run: bool = False, force: bool = False):
     tw_tz = datetime.timezone(datetime.timedelta(hours=8))
     tw_now = datetime.datetime.now(tw_tz)
     today_str = tw_now.strftime("%Y-%m-%d")
-    
+
+    # 檢查台股休市日（週末與國定假日／春節連假自動略過，不呼叫行情、不消耗 AI Token、不推播）
+    if not force and not dry_run and getattr(config, "skip_tw_holidays", True):
+        is_holiday, reason = is_tw_market_holiday(tw_now.date())
+        if is_holiday:
+            logger.info(
+                f"📅 今日 ({today_str}，{reason}) 為台股休市日，自動略過發送。(手動觸發可加 --force)"
+            )
+            return
+
     daily_hash = get_url_hash(f"MARKET_WRAP_{today_str}")
 
     # 檢查時效：若非強制執行且非 dry-run，檢查是否在合理的盤後時段內 (台灣時間 14:30 ~ 21:30)

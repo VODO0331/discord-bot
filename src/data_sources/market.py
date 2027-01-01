@@ -3,15 +3,132 @@
 使用 yfinance 抓取美股四大指數、TSM ADR 以及依產業族群分類的焦點股票。
 """
 
+from datetime import date, datetime, timedelta, timezone
 import logging
 import math
 import statistics
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 import requests
 import yfinance as yf
 from src.config import config
 
 logger = logging.getLogger(__name__)
+
+# TWSE 開休市表年度記憶體快取（避免同次執行重複查詢同年度 API）
+_TWSE_HOLIDAY_CACHE: Dict[int, Dict[str, str]] = {}
+
+# TWSE holidaySchedule 表格解析關鍵字常數
+# 步驟 1：排除實際有開盤的特殊交易日（僅比對名稱，避免封關日說明欄提及隔日無交易而誤判）
+_TWSE_TRADING_DAY_KEYWORDS = ("開始交易日", "最後交易日", "補行交易")
+# 步驟 2：正向確認真正休市無交易日（名稱與說明分開比對，兼顧僅辦理結算交割日說明為空之情形）
+_TWSE_HOLIDAY_NAME_KEYWORDS = ("無交易", "僅辦理結算交割", "休市", "放假")
+_TWSE_HOLIDAY_DESC_KEYWORDS = ("放假", "補假", "休市")
+
+
+def _parse_twse_holiday_rows(rows: List[Any]) -> Dict[str, str]:
+    """
+    解析臺灣證券交易所 holidaySchedule API 回傳的 data 列，
+    回傳真正休市無交易的日期對照表 {YYYY-MM-DD: 休市原因}。
+    """
+    holidays: Dict[str, str] = {}
+    for row in rows:
+        if not isinstance(row, (list, tuple)) or len(row) < 2:
+            continue
+        date_str = str(row[0]).strip()
+        name = str(row[1]).strip()
+        desc = str(row[2]).strip() if len(row) > 2 and row[2] is not None else ""
+
+        if not date_str or not name:
+            continue
+
+        # 優先排除實際有開盤的特殊交易日（例如「國曆新年開始交易日」、「農曆春節前最後交易日」）
+        if any(kw in name for kw in _TWSE_TRADING_DAY_KEYWORDS):
+            continue
+
+        # 名稱與說明分開比對，確認屬於真正休市無交易（含「市場無交易，僅辦理結算交割作業」）
+        is_holiday_row = (
+            any(kw in name for kw in _TWSE_HOLIDAY_NAME_KEYWORDS)
+            or any(kw in desc for kw in _TWSE_HOLIDAY_DESC_KEYWORDS)
+        )
+        if not is_holiday_row:
+            continue
+
+        reason = name.rstrip("。")
+        if "補假" in desc and "補假" not in reason:
+            reason = f"{reason}（補假）"
+        holidays[date_str] = reason
+
+    return holidays
+
+
+def _fetch_twse_holidays_for_year(year: int) -> Optional[Dict[str, str]]:
+    """
+    動態查詢 TWSE 官方開休市日期表 API（帶記憶體年度快取與 8 秒短逾時）。
+    注意：holidaySchedule 回傳的 stat 欄位為小寫 "ok"，須採不分大小寫比對。
+    若連線逾時或發生異常則回傳 None，安全降級不中斷正常交易日推播。
+    """
+    if year in _TWSE_HOLIDAY_CACHE:
+        return _TWSE_HOLIDAY_CACHE[year]
+
+    url = (
+        f"https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule"
+        f"?response=json&date={year}0101"
+    )
+    try:
+        resp = requests.get(
+            url,
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=8,
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+        # TWSE holidaySchedule 回傳之 stat 為小寫 "ok"（與 BFI82U 大寫 "OK" 不同）
+        if str(payload.get("stat", "")).lower() != "ok":
+            logger.warning(f"TWSE {year} 年開休市表 API 回傳狀態異常: {payload.get('stat')}")
+            return None
+
+        rows = payload.get("data") or []
+        holidays = _parse_twse_holiday_rows(rows)
+        _TWSE_HOLIDAY_CACHE[year] = holidays
+        logger.info(f"已載入 TWSE {year} 年開休市表，共 {len(holidays)} 個休市日")
+        return holidays
+    except Exception as e:
+        logger.warning(f"動態查詢 TWSE {year} 年開休市表失敗（安全降級不影響交易日執行）: {e}")
+        return None
+
+
+def is_tw_market_holiday(target_date: Optional[date] = None) -> Tuple[bool, str]:
+    """
+    判斷指定日期（預設為台灣時間今日）是否為台股休市日。
+    判斷順序：
+    1. 週末（週六、週日）直接回傳 (True, "週末休市")。
+    2. 本機 config.yaml 備援休市清單 (tw_holidays_fallback) 命中時立即回傳，零網路延遲。
+    3. 動態查詢 TWSE 官方 holidaySchedule API（自動覆蓋 2028+ 未來年度與臨時調整），
+       並嚴格過濾「開始交易日／最後交易日」等有開盤的備註列；API 異常時安全放行交易日。
+    """
+    if target_date is None:
+        tw_tz = timezone(timedelta(hours=8))
+        target_date = datetime.now(tw_tz).date()
+    elif isinstance(target_date, datetime):
+        target_date = target_date.date()
+
+    # 1. 週末直接判定休市
+    if target_date.weekday() >= 5:
+        return True, "週末休市"
+
+    date_str = target_date.strftime("%Y-%m-%d")
+
+    # 2. 優先查詢本機 config.yaml 備援清單（零延遲保底）
+    fallback_holidays = getattr(config, "tw_holidays_fallback", {}) or {}
+    if date_str in fallback_holidays:
+        return True, str(fallback_holidays[date_str] or "台股國定假日休市")
+
+    # 3. 動態查詢 TWSE 官方開休市日期表（自動支援 2028+ 未來年度）
+    twse_holidays = _fetch_twse_holidays_for_year(target_date.year)
+    if twse_holidays and date_str in twse_holidays:
+        return True, twse_holidays[date_str]
+
+    return False, ""
 
 
 def fetch_ticker_quote(symbol: str, display_name: Optional[str] = None) -> Dict[str, Any]:
